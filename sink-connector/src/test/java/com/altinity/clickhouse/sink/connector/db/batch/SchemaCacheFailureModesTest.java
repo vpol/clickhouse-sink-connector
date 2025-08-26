@@ -414,8 +414,8 @@ public class SchemaCacheFailureModesTest {
     }
 
     @Test
-    @DisplayName("a column read refused on the schema-evolution branch fails the batch with the metadata failure")
-    public void schemaEvolutionReReadFailureIsRaised() {
+    @DisplayName("schema evolution uses the cached map when it covers every source field")
+    public void schemaEvolutionSkipsCatalogForCachedColumns() {
         FakeCatalog catalog = new FakeCatalog();
         catalog.columns.add(new String[]{"note", "Nullable(String)", ""});
         catalog.refuseListingsAfterAlters = 0;
@@ -426,12 +426,13 @@ public class SchemaCacheFailureModesTest {
                 .field("note", Schema.OPTIONAL_STRING_SCHEMA)
                 .build();
 
-        // Every column the record carries is already cached, so no ALTER is needed; the
-        // schema-evolution branch still re-reads the column list after each AFTER record.
-        assertThrows(ColumnMetadataUnavailableException.class,
-                () -> groupBatch(catalog, records(schema, "note", 10), cached, true),
-                "the re-read on the schema-evolution branch was refused: the batch must fail, not continue "
-                        + "with the map it had before");
+        var segments = groupBatch(catalog, records(schema, "note", 10), cached, true);
+        assertEquals(1, segments.size());
+        var group = segments.get(0).entrySet().iterator().next();
+        assertTrue(group.getKey().getRight().containsKey("note"));
+        assertEquals(10, group.getValue().size());
+        assertTrue(catalog.queries.isEmpty(), "redundant catalog reads: " + catalog.queries);
+        assertEquals(0, catalog.alters);
     }
 
     @Test

@@ -69,10 +69,6 @@ public class GroupInsertQueryWithBatchRecords {
         }
     }
 
-    /** See {@link #enforcementLock(String)}. */
-    private static final ConcurrentHashMap<String, Object> ENFORCEMENT_LOCKS =
-            new ConcurrentHashMap<>();
-
     /**
      * The target table's resolved ReplacingMergeTree version column
      * ({@code DbWriter.getVersionColumn()}), or null when unknown.
@@ -335,9 +331,6 @@ public class GroupInsertQueryWithBatchRecords {
             if (record != null && record.isAppliedToClickHouse()) {
                 continue;
             }
-            boolean enableSchemaEvolution = config.getBoolean(
-                    ClickHouseSinkConnectorConfigVariables.ENABLE_SCHEMA_EVOLUTION
-                            .toString());
 
             // GUARANTEE THE CACHE MATCHES THE SOURCE BEFORE USING IT.
             //
@@ -417,24 +410,6 @@ public class GroupInsertQueryWithBatchRecords {
                         tableName, config, columnNameToDataTypeMap);
             } else if (CdcRecordState.CDC_RECORD_STATE_AFTER ==
                     getCdcSectionBasedOnOperation(record.getCdcOperation())) {
-                if (enableSchemaEvolution) {
-                    try {
-                        new ClickHouseAlterTable().alterTable(
-                                record.getAfterStruct().schema().fields(),
-                                tableName, connection, columnNameToDataTypeMap, config);
-                    } catch (Exception e) {
-                        log.error("**** ERROR ALTER TABLE: " + tableName, e);
-                    }
-                    // The re-read stays outside the catch above. A column read
-                    // that fails must fail the batch (ColumnMetadataUnavailableException,
-                    // Spec 08.06 section 3.5); keeping the pre-ALTER map here would
-                    // build the INSERT without the columns the record carries.
-                    columnNameToDataTypeMap = new DBMetadata(config)
-                            .getColumnsDataTypesForTable(tableName,
-                                    connection, databaseName);
-                }
-                // columnNameToDataTypeMap = new DBMetadata().getColumnsDataTypesForTable(
-                // tableName, connection, databaseName, config );
                 updateQueryToRecordsMap(record,
                         record.getAfterModifiedFields(), queryToRecordsMap,
                         tableName, config, columnNameToDataTypeMap);
@@ -599,6 +574,11 @@ public class GroupInsertQueryWithBatchRecords {
                 columnNameToDataTypeMap, record.getDatabase());
         MutablePair<String, Map<String, Integer>> response = templateMemo.get(templateKey);
         if (response == null) {
+            if (deleteColumn != null && schemaFields != null
+                    && schemaFields.stream().anyMatch(field -> deleteColumn.equalsIgnoreCase(field.name()))) {
+                throw new IllegalStateException("Delete marker " + deleteColumn
+                        + " conflicts with a source column of " + tableName);
+            }
             // A bare ReplacingMergeTree(ver) has a resolved version column
             // and no delete column. The engine never reads is_deleted or _sign,
             // so those names are plain columns for it: they are not
@@ -852,7 +832,7 @@ public class GroupInsertQueryWithBatchRecords {
                     // StaleSchemaCacheException. Only a positive, deterministic
                     // refusal returns false (Spec 08.04 section 3.3).
                     boolean writable = false;
-                    synchronized (enforcementLock(fullyQualifiedTableName)) {
+                    synchronized (DBMetadata.columnEnforcementLock(fullyQualifiedTableName)) {
                         writable = enforceSourceColumnIsWritable(unknown, tableName,
                                 databaseName, fullyQualifiedTableName, connection,
                                 config);
@@ -1135,7 +1115,7 @@ public class GroupInsertQueryWithBatchRecords {
      * <p>A kind that is already writable ({@code DEFAULT} or an ordinary
      * column) means another worker converted the column after the caller read
      * MATERIALIZED; no ALTER is issued and true is returned so the caller
-     * re-reads the map. The caller holds {@link #enforcementLock} for the
+     * re-reads the map. The caller holds {@link DBMetadata#columnEnforcementLock} for the
      * table around this call.</p>
      *
      * @return true when the column is now writable and the caller should
@@ -1226,17 +1206,6 @@ public class GroupInsertQueryWithBatchRecords {
      */
     private static boolean isWritableKind(String kind) {
         return kind != null && (kind.isEmpty() || "DEFAULT".equalsIgnoreCase(kind));
-    }
-
-    /**
-     * Per-table lock serialising the MATERIALIZED to DEFAULT conversion
-     * (Spec 08.04 section 3.4), so N workers that see the same column at once
-     * issue one ALTER instead of N. One lock object per fully qualified table
-     * name, never shared between tables; the map is bounded by the number of
-     * replicated tables, like the writer cache.
-     */
-    private static Object enforcementLock(String fullyQualifiedTableName) {
-        return ENFORCEMENT_LOCKS.computeIfAbsent(fullyQualifiedTableName, k -> new Object());
     }
 
     /**

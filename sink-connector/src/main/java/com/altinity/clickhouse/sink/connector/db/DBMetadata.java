@@ -17,6 +17,7 @@ import java.sql.*;
 import java.time.DateTimeException;
 import java.time.ZoneId;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * This class handles metadata-related operations for interacting with ClickHouse databases,
@@ -29,6 +30,13 @@ public class DBMetadata {
      * Logger instance for logging messages related to DBMetadata operations.
      */
     private static final Logger log = LogManager.getLogger(DBMetadata.class);
+
+    private static final Map<String, Object> COLUMN_ENFORCEMENT_LOCKS = new ConcurrentHashMap<>();
+
+    /** Serializes writable-column enforcement across workers of the same table. */
+    public static Object columnEnforcementLock(String qualifiedTableName) {
+        return COLUMN_ENFORCEMENT_LOCKS.computeIfAbsent(qualifiedTableName, name -> new Object());
+    }
 
     /**
      * The maximum number of retry attempts for database operations.
@@ -101,6 +109,12 @@ public class DBMetadata {
         REPLICATED_REPLACING_MERGE_TREE("ReplicatedReplacingMergeTree"),
 
         /**
+         * SharedReplacingMergeTree engine for ClickHouse tables.
+         * A shared version of the ReplacingMergeTree engine.
+         */
+        SHARED_REPLACING_MERGE_TREE("SharedReplacingMergeTree"),
+
+        /**
          * MergeTree engine for ClickHouse tables.
          * The most commonly used engine for tables with sorted data.
          */
@@ -131,6 +145,18 @@ public class DBMetadata {
         TABLE_ENGINE(String engine) {
             this.engine = engine;
         }
+    }
+
+    /**
+     * Checks if the table engine is a ReplacingMergeTree variant.
+     *
+     * @param engine The table engine.
+     * @return true for ReplacingMergeTree-compatible engines.
+     */
+    public static boolean isReplacingMergeTreeEngine(TABLE_ENGINE engine) {
+        return engine == TABLE_ENGINE.REPLACING_MERGE_TREE
+                || engine == TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE
+                || engine == TABLE_ENGINE.SHARED_REPLACING_MERGE_TREE;
     }
 
     /**
@@ -175,14 +201,14 @@ public class DBMetadata {
                 }
                 try (Statement retryStmt = conn.createStatement()) {
                     String showSchemaQuery = String.format(CHECK_DB_EXISTS_SQL, databaseName);
-                    ResultSet retryRs = retryStmt.executeQuery(showSchemaQuery);
-                    if (retryRs != null && retryRs.next()) {
-                        String response = retryRs.getString(1);
-                        if (response.equalsIgnoreCase(databaseName)) {
-                            result = true;
+                    try (ResultSet retryRs = retryStmt.executeQuery(showSchemaQuery)) {
+                        if (retryRs != null && retryRs.next()) {
+                            String response = retryRs.getString(1);
+                            if (response.equalsIgnoreCase(databaseName)) {
+                                result = true;
+                            }
                         }
                     }
-                    retryRs.close();
                 }
             } catch (Exception retryException) {
                 log.error("Retry attempt ({}/{}) failed", retryCount,MAX_RETRIES, retryException);
@@ -215,25 +241,14 @@ public class DBMetadata {
         while (retryCount < MAX_RETRIES) {
             try (Statement stmt = conn.createStatement()) {
                 String showSchemaQuery = String.format("show create table %s.`%s`", databaseName, tableName);
-                ResultSet rs = stmt.executeQuery(showSchemaQuery);
-                if (rs != null && rs.next()) {
-                    String response = rs.getString(1);
-                    // Determine table engine type based on the response.
-                    if (response.contains(TABLE_ENGINE.COLLAPSING_MERGE_TREE.engine)) {
-                        result.left = TABLE_ENGINE.COLLAPSING_MERGE_TREE;
-                        result.right = getSignColumnForCollapsingMergeTree(response);
-                    } else if (response.contains(TABLE_ENGINE.REPLACING_MERGE_TREE.engine)) {
-                        result.left = TABLE_ENGINE.REPLACING_MERGE_TREE;
-                        result.right = getVersionColumnForReplacingMergeTree(response);
-                    } else if (response.contains(TABLE_ENGINE.MERGE_TREE.engine)) {
-                        result.left = TABLE_ENGINE.MERGE_TREE;
-                    } else {
-                        result.left = TABLE_ENGINE.DEFAULT;
+                try (ResultSet rs = stmt.executeQuery(showSchemaQuery)) {
+                    if (rs != null && rs.next()) {
+                        String response = rs.getString(1);
+                        // Determine table engine type based on the response.
+                        result = getEngineFromResponse(response);
                     }
+                    log.info("getTableEngineUsingShowTable ResultSet: " + rs);
                 }
-                rs.close();
-                stmt.close();
-                log.info("getTableEngineUsingShowTable ResultSet: " + rs);
                 break;
             } catch (Exception e) {
                 try {
@@ -279,6 +294,13 @@ public class DBMetadata {
     public static final String REPLICATED_REPLACING_MERGE_TREE_VER_PREFIX = "ReplicatedReplacingMergeTree(";
 
     /**
+     * Constant prefix for the version column in the SharedReplacingMergeTree engine.
+     * This prefix is used to identify the version column in the table schema for the
+     * SharedReplacingMergeTree engine.
+     * */
+    public static final String SHARED_REPLACING_MERGE_TREE_VER_PREFIX = "SharedReplacingMergeTree(";
+
+    /**
      * Extracts the sign column name for the CollapsingMergeTree engine from the
      * CREATE DML statement.
      *
@@ -307,7 +329,17 @@ public class DBMetadata {
     public String getVersionColumnForReplacingMergeTree(String createDML) {
         String versionColumn = "ver";
 
-        if (createDML.contains(TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.getEngine())) {
+        if (createDML.contains(TABLE_ENGINE.SHARED_REPLACING_MERGE_TREE.getEngine())) {
+            String parameters = StringUtils.substringBetween(createDML, SHARED_REPLACING_MERGE_TREE_VER_PREFIX, ")");
+            if(parameters != null) {
+                String[] parameterArray = parameters.split(",");
+                if(parameterArray.length == 3) {
+                    versionColumn = parameterArray[2].trim();
+                } else if(parameterArray.length == 4) {
+                    versionColumn = parameterArray[2].trim() + "," + parameterArray[3].trim();
+                }
+            }
+        } else if (createDML.contains(TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.getEngine())) {
             String parameters = StringUtils.substringBetween(createDML, REPLICATED_REPLACING_MERGE_TREE_VER_PREFIX, ")");
             if (parameters != null) {
                 String[] parameterArray = parameters.split(",");
@@ -392,15 +424,14 @@ public class DBMetadata {
             try (Statement stmt = conn.createStatement()) {
                 String showSchemaQuery = String.format("select engine_full from system.tables where name='%s' and database='%s'",
                         tableName, database);
-                ResultSet rs = stmt.executeQuery(showSchemaQuery);
-                if (rs != null && rs.next()) {
-                    String response = rs.getString(1);
-                    result = getEngineFromResponse(response);
-                } else {
-                    log.debug("Error: Table not found in system tables: " + tableName + " Database: " + database);
+                try (ResultSet rs = stmt.executeQuery(showSchemaQuery)) {
+                    if (rs != null && rs.next()) {
+                        String response = rs.getString(1);
+                        result = getEngineFromResponse(response);
+                    } else {
+                        log.debug("Error: Table not found in system tables: " + tableName + " Database: " + database);
+                    }
                 }
-                rs.close();
-                stmt.close();
             }
         } catch (Exception e) {
             log.debug("getTableEngineUsingSystemTables exception", e);
@@ -423,6 +454,9 @@ public class DBMetadata {
         if (response.contains(TABLE_ENGINE.COLLAPSING_MERGE_TREE.engine)) {
             result.left = TABLE_ENGINE.COLLAPSING_MERGE_TREE;
             result.right = getSignColumnForCollapsingMergeTree(response);
+        } else if (response.contains(TABLE_ENGINE.SHARED_REPLACING_MERGE_TREE.engine)) {
+            result.left = TABLE_ENGINE.SHARED_REPLACING_MERGE_TREE;
+            result.right = getVersionColumnForReplacingMergeTree(response);
         } else if (response.contains(TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.engine)) {
             result.left = TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE;
             result.right = getVersionColumnForReplacingMergeTree(response);
@@ -488,8 +522,8 @@ public class DBMetadata {
         String query = String.format("SELECT name AS column_name, type LIKE 'Nullable(%%' AS is_nullable " +
                 "FROM system.columns WHERE (table = '%s') AND (database = '%s')", tableName, database);
 
-        try (Statement stmt = conn.createStatement()) {
-            ResultSet rs = stmt.executeQuery(query);
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(query)) {
             while (rs.next()) {
                 String columnName = rs.getString("column_name");
                 boolean isNullable = rs.getBoolean("is_nullable");
@@ -1393,7 +1427,6 @@ public class DBMetadata {
         int maxAttempts = throwOnExhaustion ? Math.max(1, MAX_RETRIES) : MAX_RETRIES;
         int attempts = 0;
         String result = null;
-        ResultSet rs = null;
         SQLException lastFailure = null;
         boolean succeeded = false;
         while (attempts < maxAttempts) {
@@ -1408,13 +1441,15 @@ public class DBMetadata {
                             "ClickHouse connection is not available for query: "
                                     + sql);
                 }
-                PreparedStatement ps = conn.prepareStatement(sql);
-                // Use execute() so DDL/DML statements (e.g. CREATE DATABASE, CREATE TABLE,
-                // INSERT, SYSTEM ...) that do not produce a ResultSet are supported by
-                // strict JDBC drivers (clickhouse-jdbc >= 0.9.x, which rejects executeQuery()
-                // for statements that do not return a ResultSet).
-                if (ps.execute()) {
-                    rs = ps.getResultSet();
+                try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                    // execute() supports both DDL/DML and result-producing queries.
+                    if (ps.execute()) {
+                        try (ResultSet rs = ps.getResultSet()) {
+                            while (rs.next()) {
+                                result = rs.getString(1);
+                            }
+                        }
+                    }
                 }
                 // The statement ran. Clear the failure carried by an earlier
                 // attempt: without this, a statement that recovered on a retry
@@ -1469,11 +1504,6 @@ public class DBMetadata {
                     attempts, sql), lastFailure);
         }
 
-        if (rs != null) {
-            while(rs.next()) {
-                result = rs.getString(1);
-            }
-        }
         return result;
     }
 
