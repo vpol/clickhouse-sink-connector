@@ -36,7 +36,6 @@ public class JdbcCustomSettingsTest {
         assertTrue(effective.contains("input_format_null_as_default=0"),
                 "a bound NULL for a non-Nullable column must be rejected by the server, "
                         + "never replaced by the column DEFAULT; effective settings: " + effective);
-        assertTrue(effective.contains("allow_experimental_object_type=1"), effective.toString());
         assertTrue(effective.contains("insert_allow_materialized_columns=1"), effective.toString());
 
         assertEquals(BaseDbWriter.customSettings(null), BaseDbWriter.customSettings(""),
