@@ -38,7 +38,7 @@ public class BaseDbWriterSettingsMergeTest {
 
         assertEquals("1", effective.get("async_insert"));
         assertEquals("1", effective.get("insert_allow_materialized_columns"), effective.toString());
-        assertEquals("1", effective.get("allow_experimental_object_type"), effective.toString());
+        assertFalse(effective.containsKey("allow_experimental_object_type"), effective.toString());
         assertEquals("0", effective.get("input_format_null_as_default"), effective.toString());
     }
 
@@ -46,12 +46,12 @@ public class BaseDbWriterSettingsMergeTest {
     @DisplayName("a user value overrides exactly its own default key and every other default is kept")
     void userOverridesIndividualDefaultKey() {
         Map<String, String> effective = asMap(
-                BaseDbWriter.customSettings("allow_experimental_object_type=0"));
+                BaseDbWriter.customSettings("input_format_null_as_default=1,allow_experimental_object_type=0"));
 
-        assertEquals("0", effective.get("allow_experimental_object_type"), effective.toString());
+        assertFalse(effective.containsKey("allow_experimental_object_type"), effective.toString());
         assertEquals("1", effective.get("insert_allow_materialized_columns"), effective.toString());
-        assertEquals("0", effective.get("input_format_null_as_default"), effective.toString());
-        assertEquals(3, effective.size(), "no key is duplicated: " + effective);
+        assertEquals("1", effective.get("input_format_null_as_default"), effective.toString());
+        assertEquals(2, effective.size(), "no key is duplicated: " + effective);
     }
 
     @Test

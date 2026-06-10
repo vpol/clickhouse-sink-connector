@@ -6,9 +6,11 @@ import com.altinity.clickhouse.sink.connector.db.operations.ClickHouseCreateData
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Properties;
+import java.util.stream.Collectors;
 import com.zaxxer.hikari.HikariDataSource;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -26,6 +28,12 @@ public class BaseDbWriter {
      * for a retry is computed as <code>maxRetries * RETRY_DELAY_MS</code>.
      */
     private static final int RETRY_DELAY_MS = 5000;
+
+    /**
+     * ClickHouse Cloud does not allow clients to change this setting.
+     */
+    private static final String ALLOW_EXPERIMENTAL_OBJECT_TYPE =
+            "allow_experimental_object_type";
 
     /**
      * The name of the database client.
@@ -178,18 +186,17 @@ public class BaseDbWriter {
      * {@code clickhouse.jdbc.settings} is not configured (Spec 07.07 section 3.2.1).
      */
     static final String DEFAULT_CUSTOM_SETTINGS = NULL_AS_DEFAULT_SETTING + "=0,"
-            + "allow_experimental_object_type=1,insert_allow_materialized_columns=1";
+            + "insert_allow_materialized_columns=1";
 
     /**
      * Resolves the {@code custom_settings} JDBC property from the user's
      * {@code clickhouse.jdbc.settings} value.
      *
      * <p>The user's list is MERGED with {@link #DEFAULT_CUSTOM_SETTINGS}: every
-     * user entry is kept, in the user's order, and every default key the user
+     * Cloud-compatible user entry is kept, in the user's order, and every default key the user
      * did not mention is appended. A user entry therefore overrides the default
      * for that one key only; configuring an unrelated session setting must not
-     * silently drop {@code insert_allow_materialized_columns=1} or
-     * {@code allow_experimental_object_type=1}, nor re-enable DEFAULT
+     * silently drop {@code insert_allow_materialized_columns=1} or re-enable DEFAULT
      * substitution by omitting {@code input_format_null_as_default=0}. A user
      * who sets a default key explicitly, to either value, is honoured -- the
      * choice is then visible in the configuration rather than silent.</p>
@@ -202,6 +209,11 @@ public class BaseDbWriter {
      * @return the comma-separated settings list to open connections with
      */
     static String customSettings(String userJdbcSettings) {
+        if (containsBlockedClickHouseCloudSetting(userJdbcSettings)) {
+            log.warn("Skipping ClickHouse setting {} because it cannot be changed by the client",
+                    ALLOW_EXPERIMENTAL_OBJECT_TYPE);
+            userJdbcSettings = sanitizeJdbcSettings(userJdbcSettings);
+        }
         if (userJdbcSettings == null || userJdbcSettings.trim().isEmpty()) {
             return DEFAULT_CUSTOM_SETTINGS;
         }
@@ -304,6 +316,50 @@ public class BaseDbWriter {
             properties.setProperty(key, keyValue[1].trim());
         }
         return properties;
+    }
+
+    /**
+     * Removes ClickHouse settings that cannot be changed by the client in
+     * ClickHouse Cloud.
+     *
+     * @param jdbcSettings comma-separated ClickHouse settings
+     * @return sanitized settings string
+     */
+    static String sanitizeJdbcSettings(String jdbcSettings) {
+        if (jdbcSettings == null || jdbcSettings.isEmpty()) {
+            return "";
+        }
+
+        return Arrays.stream(jdbcSettings.split(","))
+                .map(String::trim)
+                .filter(setting -> !setting.isEmpty())
+                .filter(setting -> {
+                    String[] keyValue = setting.split("=", 2);
+                    return !ALLOW_EXPERIMENTAL_OBJECT_TYPE
+                            .equalsIgnoreCase(keyValue[0].trim());
+                })
+                .collect(Collectors.joining(","));
+    }
+
+    /**
+     * Checks if the JDBC settings include a setting blocked by ClickHouse Cloud.
+     *
+     * @param jdbcSettings comma-separated ClickHouse settings
+     * @return true when a blocked setting is present
+     */
+    static boolean containsBlockedClickHouseCloudSetting(String jdbcSettings) {
+        if (jdbcSettings == null || jdbcSettings.isEmpty()) {
+            return false;
+        }
+
+        return Arrays.stream(jdbcSettings.split(","))
+                .map(String::trim)
+                .filter(setting -> !setting.isEmpty())
+                .anyMatch(setting -> {
+                    String[] keyValue = setting.split("=", 2);
+                    return ALLOW_EXPERIMENTAL_OBJECT_TYPE
+                            .equalsIgnoreCase(keyValue[0].trim());
+                });
     }
 
     /**
@@ -544,9 +600,8 @@ public class BaseDbWriter {
                 conn = hikariDbSource.getConnection();
             }
         } catch (Exception e) {
-            // The exception OBJECT, not string concatenation: the concatenated form
-            // printed only toString() and lost the stack trace.
             log.error("Error creating ClickHouse connection", e);
+            throw new IllegalStateException("Error creating ClickHouse connection", e);
         }
         return conn;
     }
