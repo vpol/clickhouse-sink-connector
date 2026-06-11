@@ -372,23 +372,9 @@ public class GroupInsertQueryWithBatchRecords {
                         tableName, config, columnNameToDataTypeMap);
             } else if (CdcRecordState.CDC_RECORD_STATE_AFTER ==
                     getCdcSectionBasedOnOperation(record.getCdcOperation())) {
-                if (enableSchemaEvolution) {
-                    try {
-                        List<Field> afterFields =
-                                record.getAfterStruct().schema().fields();
-                        if (hasMissingColumns(afterFields,
-                                columnNameToDataTypeMap)) {
-                            new ClickHouseAlterTable().alterTable(
-                                    afterFields, tableName, connection,
-                                    columnNameToDataTypeMap, config);
-                            columnNameToDataTypeMap = new DBMetadata(config)
-                                    .getColumnsDataTypesForTable(tableName,
-                                            connection, databaseName);
-                        }
-                    } catch (Exception e) {
-                        log.error("**** ERROR ALTER TABLE: " + tableName, e);
-                    }
-                }
+                columnNameToDataTypeMap = evolveSchemaIfEnabled(
+                        enableSchemaEvolution, record, tableName, databaseName,
+                        connection, columnNameToDataTypeMap, config);
                 // columnNameToDataTypeMap = new DBMetadata().getColumnsDataTypesForTable(
                 // tableName, connection, databaseName, config );
                 updateQueryToRecordsMap(record,
@@ -407,6 +393,9 @@ public class GroupInsertQueryWithBatchRecords {
             // 04.04 section 3.1).
             else if (CdcRecordState.CDC_RECORD_STATE_BOTH ==
                     getCdcSectionBasedOnOperation(record.getCdcOperation())) {
+                columnNameToDataTypeMap = evolveSchemaIfEnabled(
+                        enableSchemaEvolution, record, tableName, databaseName,
+                        connection, columnNameToDataTypeMap, config);
                 // In history mode the handler builds its own SCD Type 2
                 // statement from the after image; the standard flow binds
                 // both images from the one entry. Either way: one entry.
@@ -457,6 +446,39 @@ public class GroupInsertQueryWithBatchRecords {
         return String.format("Record(operation=%s, topic=%s, partition=%s, offset=%s)",
                 record.getCdcOperation() == null ? null : record.getCdcOperation().getOperation(),
                 record.getTopic(), record.getKafkaPartition(), record.getKafkaOffset());
+    }
+
+    private Map<String, String> evolveSchemaIfEnabled(
+            boolean enableSchemaEvolution,
+            ClickHouseStruct record,
+            String tableName,
+            String databaseName,
+            Connection connection,
+            Map<String, String> columnNameToDataTypeMap,
+            ClickHouseSinkConnectorConfig config) {
+        if (!enableSchemaEvolution || record.getAfterStruct() == null) {
+            return columnNameToDataTypeMap;
+        }
+
+        List<Field> afterFields = record.getAfterStruct().schema().fields();
+        if (!hasMissingColumns(afterFields, columnNameToDataTypeMap)) {
+            return columnNameToDataTypeMap;
+        }
+
+        try {
+            new ClickHouseAlterTable().alterTable(
+                    afterFields,
+                    tableName, connection, columnNameToDataTypeMap, config);
+            Map<String, String> refreshedColumnMap = new DBMetadata(config)
+                    .getColumnsDataTypesForTable(tableName,
+                            connection, databaseName);
+            columnNameToDataTypeMap.clear();
+            columnNameToDataTypeMap.putAll(refreshedColumnMap);
+        } catch (Exception e) {
+            log.error("**** ERROR ALTER TABLE: " + tableName, e);
+        }
+
+        return columnNameToDataTypeMap;
     }
 
     /**
