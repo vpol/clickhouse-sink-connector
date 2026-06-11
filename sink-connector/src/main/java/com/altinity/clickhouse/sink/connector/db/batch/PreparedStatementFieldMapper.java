@@ -868,8 +868,7 @@ public class PreparedStatementFieldMapper {
                              DBMetadata.TABLE_ENGINE engine,
                              String tableName,
                              String what) {
-        if (engine != DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE
-                && engine != DBMetadata.TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE) {
+        if (!DBMetadata.isReplacingMergeTreeEngine(engine)) {
             return;
         }
         if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.IGNORE_DELETE.toString())
@@ -921,34 +920,28 @@ public class PreparedStatementFieldMapper {
                         replacingMergeTreeDeleteColumn, "delete", "ReplacingMergeTree",
                         "its default, so a DELETE inserts a LIVE row and the row is resurrected");
             }
-            if (columnNameToIndexMap.containsKey(replacingMergeTreeDeleteColumn) &&
-                    !config.getBoolean(ClickHouseSinkConnectorConfigVariables.IGNORE_DELETE.toString())) {
-                if (record.getCdcOperation().getOperation().equalsIgnoreCase(ClickHouseConverter.CDC_OPERATION.DELETE.getOperation())) {
-                    // if after section and REPLICATION HISTORY ENABLE is set to true in config
-                    if(config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())) {
-                        if(!beforeSection){
-                            if (replacingMergeTreeWithIsDeletedColumn)
-                                ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), 1);
-                            else
-                                ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), -1);
-                        } else {
-                            // before section.
-                            if (replacingMergeTreeWithIsDeletedColumn)
-                                ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), 0);
-                            else
-                                ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), 1);
-                        }
+            if (columnNameToIndexMap.containsKey(replacingMergeTreeDeleteColumn)) {
+                int deleteColumnIndex = columnNameToIndexMap.get(replacingMergeTreeDeleteColumn);
+                int notDeletedValue = replacingMergeTreeWithIsDeletedColumn ? 0 : 1;
+                int deletedValue = replacingMergeTreeWithIsDeletedColumn ? 1 : -1;
+                boolean isDelete = record.getCdcOperation().getOperation()
+                        .equalsIgnoreCase(ClickHouseConverter.CDC_OPERATION.DELETE.getOperation());
+                boolean ignoreDelete = config.getBoolean(ClickHouseSinkConnectorConfigVariables.IGNORE_DELETE.toString());
+
+                if (!isDelete || ignoreDelete) {
+                    ps.setInt(deleteColumnIndex, notDeletedValue);
+                    return;
+                }
+
+                // if after section and REPLICATION HISTORY ENABLE is set to true in config
+                if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())) {
+                    if (!beforeSection) {
+                        ps.setInt(deleteColumnIndex, deletedValue);
                     } else {
-                        if (replacingMergeTreeWithIsDeletedColumn)
-                            ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), 1);
-                        else
-                            ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), -1);
+                        ps.setInt(deleteColumnIndex, notDeletedValue);
                     }
                 } else {
-                    if (replacingMergeTreeWithIsDeletedColumn)
-                        ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), 0);
-                    else
-                        ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), 1);
+                    ps.setInt(deleteColumnIndex, deletedValue);
                 }
             }
         }
