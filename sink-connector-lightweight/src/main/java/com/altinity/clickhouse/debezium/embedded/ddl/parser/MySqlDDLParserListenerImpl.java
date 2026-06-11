@@ -891,6 +891,18 @@ public class MySqlDDLParserListenerImpl extends MySQLDDLParserBaseListener {
         // The is_deleted column name for the engine clause, renamed
         // _is_deleted on a collision with a source column.
         String isDeletedColumn = ReplacingMergeTreeKeyPolicy.resolveIsDeletedColumnName(columnNames);
+        String deleteColumnSetting = ClickHouseSinkConnectorConfigVariables.REPLACING_MERGE_TREE_DELETE_COLUMN.toString();
+        if (config.originals().containsKey(deleteColumnSetting)) {
+            String configuredDeleteColumn = config.getString(deleteColumnSetting);
+            if (configuredDeleteColumn != null && !configuredDeleteColumn.isEmpty()) {
+                for (String columnName : columnNames) {
+                    if (columnName.replace("`", "").equalsIgnoreCase(configuredDeleteColumn)) {
+                        throw new IllegalArgumentException("Configured delete column conflicts with source column: " + configuredDeleteColumn);
+                    }
+                }
+                isDeletedColumn = configuredDeleteColumn;
+            }
+        }
 
         // Check if the destination is ReplicatedReplacingMergeTree.
         boolean isReplicatedReplacingMergeTree = config.getBoolean(ClickHouseSinkConnectorConfigVariables

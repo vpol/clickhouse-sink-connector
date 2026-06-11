@@ -197,14 +197,16 @@ public class PreparedStatementExecutorFailureModesTest {
         });
         List<Map<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>>> attempt1Segments =
                 new ArrayList<>();
-        new GroupInsertQueryWithBatchRecords().groupQueryWithRecords(records, attempt1Segments,
+        new GroupInsertQueryWithBatchRecords("_version", null, "is_deleted")
+                .groupQueryWithRecords(records, attempt1Segments,
                 new HashMap<>(), new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(props)), "t", "db",
                 connectionReturning(failingPs), columns());
 
-        assertThrows(RuntimeException.class, () ->
+        RuntimeException failure = assertThrows(RuntimeException.class, () ->
                 executor().addToPreparedStatementBatch("topic", attempt1Segments, new BlockMetaData(),
                         new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(props)), connectionReturning(failingPs), "t", columns(),
                         DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE));
+        assertTrue(failure.toString().contains("Code: 252"), "expected the scripted JDBC failure: " + failure);
         assertEquals(Collections.singletonList(1), executedAttempt1, "chunk 1 executed; chunk 2 threw");
         assertTrue(records.get(0).isAppliedToClickHouse(),
                 "record 1's chunk returned from executeBatch() without throwing: it is durable");
@@ -218,7 +220,8 @@ public class PreparedStatementExecutorFailureModesTest {
         PreparedStatement succeedingPs = scriptedStatement(executedAttempt2, n -> new int[]{1});
         List<Map<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>>> attempt2Segments =
                 new ArrayList<>();
-        new GroupInsertQueryWithBatchRecords().groupQueryWithRecords(records, attempt2Segments,
+        new GroupInsertQueryWithBatchRecords("_version", null, "is_deleted")
+                .groupQueryWithRecords(records, attempt2Segments,
                 new HashMap<>(), new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(props)), "t", "db",
                 connectionReturning(succeedingPs), columns());
 
@@ -293,7 +296,8 @@ public class PreparedStatementExecutorFailureModesTest {
                 n == 2 ? new int[]{Statement.EXECUTE_FAILED} : new int[]{1});
         List<Map<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>>> attempt1Segments =
                 new ArrayList<>();
-        new GroupInsertQueryWithBatchRecords().groupQueryWithRecords(batch, attempt1Segments, new HashMap<>(),
+        new GroupInsertQueryWithBatchRecords("_version", null, "is_deleted")
+                .groupQueryWithRecords(batch, attempt1Segments, new HashMap<>(),
                 new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(props)), "t", "db",
                 connectionReturning(flaggedPs), columns());
 
@@ -319,7 +323,8 @@ public class PreparedStatementExecutorFailureModesTest {
         PreparedStatement succeedingPs = scriptedStatement(executedAttempt2, n -> new int[]{1});
         List<Map<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>>> attempt2Segments =
                 new ArrayList<>();
-        new GroupInsertQueryWithBatchRecords().groupQueryWithRecords(batch, attempt2Segments, new HashMap<>(),
+        new GroupInsertQueryWithBatchRecords("_version", null, "is_deleted")
+                .groupQueryWithRecords(batch, attempt2Segments, new HashMap<>(),
                 new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(props)), "t", "db",
                 connectionReturning(succeedingPs), columns());
 

@@ -28,7 +28,7 @@ public class ReplicationHistoryEpochLiteralTest {
     private static final long OVERLAP_SECOND_PASS = 1793518200L;
 
     private static String bulkClose(String validToMax, String binlogTs, String zone) {
-        return new QueryFormatter().getInsertQueryForBulkClose("h.items", true, validToMax, binlogTs, 7L, "T", zone);
+        return new QueryFormatter().getInsertQueryForBulkClose("h.items", java.util.List.of("id"), "is_deleted", validToMax, binlogTs, 7L, "T", zone);
     }
 
     @Test

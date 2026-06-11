@@ -26,6 +26,8 @@ import java.util.List;
 import java.util.Map;
 
 import static io.debezium.storage.jdbc.offset.JdbcOffsetBackingStoreConfig.OFFSET_STORAGE_PREFIX;
+import static com.altinity.clickhouse.sink.connector.db.ClickHouseDbConstants.CLOSE_ID_COLUMN;
+import static com.altinity.clickhouse.sink.connector.db.ClickHouseDbConstants.IS_DELETED_COLUMN;
 
 /**
  * Class that abstracts all functionality related to interacting
@@ -361,6 +363,13 @@ public class DbWriter extends BaseDbWriter {
         if (this.engine == null || this.tableEngineResponse == null) {
             return;
         }
+        if (this.columnNameToDataTypeMap != null && this.columnNameToDataTypeMap.containsKey(CLOSE_ID_COLUMN)
+                && config.usesPostgresHistoryCloseIds()
+                && (!"String".equals(this.columnNameToDataTypeMap.get(CLOSE_ID_COLUMN))
+                    || !this.sortingKeyColumns.contains(CLOSE_ID_COLUMN))) {
+            throw new IllegalStateException("PostgreSQL history table " + database + "." + tableName
+                    + " requires " + CLOSE_ID_COLUMN + " String in its sorting key");
+        }
 
         // Re-derived from scratch on every call: this also runs on a metadata
         // refresh, where a table dropped and recreated with another engine must
@@ -370,14 +379,12 @@ public class DbWriter extends BaseDbWriter {
         this.replacingMergeTreeDeleteColumn = null;
         this.replacingMergeTreeWithIsDeletedColumn = false;
 
-        String engineName = this.engine.getEngine();
-
-        if (isReplacingMergeTreeEngine(engineName)) {
+        if (DBMetadata.isReplacingMergeTreeEngine(this.engine)) {
             configureReplacingMergeTreeColumns(tableEngineResponse.getRight());
             requireReplacingMergeTreeColumns(database, tableName, this.versionColumn,
                     this.replacingMergeTreeDeleteColumn, this.columnNameToDataTypeMap,
                     this.config.getBoolean(ClickHouseSinkConnectorConfigVariables.IGNORE_DELETE.toString()));
-        } else if (isCollapsingMergeTreeEngine(engineName)) {
+        } else if (isCollapsingMergeTreeEngine(this.engine.getEngine())) {
             this.signColumn = tableEngineResponse.getRight();
         }
     }
@@ -475,16 +482,6 @@ public class DbWriter extends BaseDbWriter {
     }
 
     /**
-     * Checks if the engine is a ReplacingMergeTree variant.
-     */
-    private boolean isReplacingMergeTreeEngine(String engineName) {
-        return engineName.equalsIgnoreCase(
-                DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE.getEngine())
-                || engineName.equalsIgnoreCase(
-                DBMetadata.TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.getEngine());
-    }
-
-    /**
      * Checks if the engine is a CollapsingMergeTree variant.
      */
     private boolean isCollapsingMergeTreeEngine(String engineName) {
@@ -529,7 +526,59 @@ public class DbWriter extends BaseDbWriter {
                 ? rmtColumns.split(",")[0].trim()
                 : rmtColumns;
         this.replacingMergeTreeDeleteColumn = resolveReplacingMergeTreeDeleteColumn(rmtColumns);
-        this.replacingMergeTreeWithIsDeletedColumn = this.replacingMergeTreeDeleteColumn != null;
+        try {
+            makeEngineColumnWritable(versionColumn);
+            if (replacingMergeTreeDeleteColumn == null && versionColumn != null
+                    && !versionColumn.isBlank() && hasColumn(columnNameToDataTypeMap, versionColumn)
+                    && "toUnixTimestamp64Nano(now64(9))".equals(
+                            dbMetadata.getColumnDefaultExpressionOrThrow(tableName, database, versionColumn, conn))) {
+                // Legacy generated metadata (08.01 §3.2.1). Readers filter this flag after FINAL.
+                String configured = config.getString(
+                        ClickHouseSinkConnectorConfigVariables.REPLACING_MERGE_TREE_DELETE_COLUMN.toString());
+                if (isGeneratedMarker(configured)) {
+                    replacingMergeTreeDeleteColumn = configured;
+                } else if (!IS_DELETED_COLUMN.equalsIgnoreCase(configured) && isGeneratedMarker(IS_DELETED_COLUMN)) {
+                    replacingMergeTreeDeleteColumn = IS_DELETED_COLUMN;
+                }
+            }
+            makeEngineColumnWritable(replacingMergeTreeDeleteColumn);
+            this.replacingMergeTreeWithIsDeletedColumn = this.replacingMergeTreeDeleteColumn != null;
+        } catch (SQLException e) {
+            throw new ColumnMetadataUnavailableException(
+                    "Cannot verify engine columns of " + database + "." + tableName, e);
+        }
+    }
+
+    private boolean isGeneratedMarker(String column) throws SQLException {
+        if (column == null || column.isBlank()) {
+            return false;
+        }
+        String kind = dbMetadata.getColumnDefaultKindOrThrow(tableName, database, column, conn);
+        return ("MATERIALIZED".equalsIgnoreCase(kind) || "DEFAULT".equalsIgnoreCase(kind))
+                && "UInt8".equals(dbMetadata.getColumnTypeOrThrow(tableName, database, column, conn))
+                && "0".equals(dbMetadata.getColumnDefaultExpressionOrThrow(tableName, database, column, conn));
+    }
+
+    private void makeEngineColumnWritable(String column) throws SQLException {
+        if (column == null || column.isBlank() || hasColumn(columnNameToDataTypeMap, column)) {
+            return;
+        }
+        synchronized (DBMetadata.columnEnforcementLock(database + "." + tableName)) {
+            String kind = dbMetadata.getColumnDefaultKindOrThrow(tableName, database, column, conn);
+            if ("MATERIALIZED".equalsIgnoreCase(kind)) {
+                String type = dbMetadata.getColumnTypeOrThrow(tableName, database, column, conn);
+                if (!dbMetadata.makeColumnWritableOrThrow(tableName, database, column, type, conn)) {
+                    throw new IllegalStateException("Cannot make engine column writable: "
+                            + database + "." + tableName + "." + column);
+                }
+                log.warn("Converted engine column {}.{}.{} from MATERIALIZED to DEFAULT. Stored versions "
+                                + "and previously missed DELETEs require separate reconciliation.",
+                        database, tableName, column);
+            } else if (kind == null || !(kind.isEmpty() || "DEFAULT".equalsIgnoreCase(kind))) {
+                return;
+            }
+            columnNameToDataTypeMap = dbMetadata.getColumnsDataTypesForTable(tableName, conn, database);
+        }
     }
 
     /**
@@ -645,7 +694,7 @@ public class DbWriter extends BaseDbWriter {
         // the INSERT and stored as 0 -- a delete landing as a live row.
         try {
             configureEngineSpecificColumns();
-        } catch (IllegalStateException e) {
+        } catch (IllegalStateException | ColumnMetadataUnavailableException e) {
             // The constructor refuses such a table by throwing before any
             // caller can cache the writer. Here the writer is already cached,
             // so also make it report unresolved metadata: the next batch then

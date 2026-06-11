@@ -46,6 +46,7 @@ public class PreparedStatementExecutor {
     private PreparedStatementFieldMapper fieldMapper;
 
     private ZoneId serverTimeZone;
+    private final String replacingMergeTreeDeleteColumn;
 
     /**
      * Supplies the target table's sorting-key columns, in key order.
@@ -101,6 +102,7 @@ public class PreparedStatementExecutor {
 
         this.databaseName = databaseName;
         this.serverTimeZone = serverTimeZone;
+        this.replacingMergeTreeDeleteColumn = replacingMergeTreeDeleteColumn;
         this.sortingKeyColumnsSupplier =
                 sortingKeyColumnsSupplier == null ? ArrayList::new : sortingKeyColumnsSupplier;
         // Initialize the field mapper with the same configuration
@@ -193,16 +195,15 @@ public class PreparedStatementExecutor {
                         // its open sorting key, and the closed history survives.
                         // This path only INSERTS: nothing is truncated or destroyed.
                         ReplicationHistoryHandler historyHandler =
-                                new ReplicationHistoryHandler(config, this.serverTimeZone, metadata);
+                                new ReplicationHistoryHandler(config, this.serverTimeZone, metadata,
+                                        replacingMergeTreeDeleteColumn);
                         try {
                             historyHandler.executeHistoryBulkClose(conn, databaseName + "." + tableName,
-                                    columnToDataTypeMap.containsKey(ClickHouseDbConstants.IS_DELETED_COLUMN),
-                                    // effectiveEventTimestampSeconds(), not getTsSec(): the Kafka Connect
-                                    // path never populates source.ts_sec, so the bulk-close marker was
-                                    // stamped epoch 0.
-                                    truncateEvent.effectiveEventTimestampSeconds(),
+                                    historyHandler.hasDeleteColumn(columnToDataTypeMap),
+                                    truncateEvent.getSourceTimestampMillis() / 1000,
                                     historyHandler.resolveVersion(truncateEvent),
-                                    ClickHouseConverter.CDC_OPERATION.TRUNCATE);
+                                    ClickHouseConverter.CDC_OPERATION.TRUNCATE,
+                                    historyHandler.closeIdFor(truncateEvent, columnToDataTypeMap));
                         } catch (SQLException e) {
                             // The bulk close was NOT applied; the batch fails here.
                             throw new RuntimeException(String.format(
@@ -350,7 +351,8 @@ public class PreparedStatementExecutor {
             DBMetadata metadata = new DBMetadata(config);
             ReplicationHistoryHandler replicationHistoryHandler = null;
             if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())) {
-                replicationHistoryHandler = new ReplicationHistoryHandler(config, this.serverTimeZone, metadata);
+                replicationHistoryHandler = new ReplicationHistoryHandler(config, this.serverTimeZone,
+                        metadata, replacingMergeTreeDeleteColumn);
             }
             // Records staged on ps (addBatch()) since the last point this
             // chunk is known to be durable in ClickHouse -- the start of the
@@ -372,6 +374,13 @@ public class PreparedStatementExecutor {
                         bmd.update(record);
                     } catch (Exception e) {
                         log.error("**** ERROR: updating Prometheus", e);
+                    }
+
+                    // Keep ignored deletes in the original batch for ordered offset
+                    // commits, but never bind their potentially key-only before-image.
+                    if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.IGNORE_DELETE.toString())
+                            && record.getCdcOperation() == ClickHouseConverter.CDC_OPERATION.DELETE) {
+                        continue;
                     }
 
                     if (GroupInsertQueryWithBatchRecords.isTruncate(record)) {
@@ -483,7 +492,7 @@ public class PreparedStatementExecutor {
                         // Skipped in replication-history mode: that mode keeps its own SCD
                         // Type 2 history via ReplicationHistoryHandler, whose sorting key
                         // includes deleted_time, and it retires the old version itself.
-                        else if (replicationHistoryHandler == null && isReplacingMergeTree(engine)
+                        else if (replicationHistoryHandler == null && DBMetadata.isReplacingMergeTreeEngine(engine)
                                 && updateRelocatesSortingKey(record)) {
                             fieldMapper.insertTombstonePreparedStatement(entry.getKey().right, ps,
                                     record.getBeforeModifiedFields(), record, record.getBeforeStruct(),
@@ -678,22 +687,6 @@ public class PreparedStatementExecutor {
         }
         return batchResult.length + " statements acknowledged"
                 + (failed == 0 ? "" : ", " + failed + " marked EXECUTE_FAILED");
-    }
-
-    /**
-     * Whether the engine deduplicates by sorting key, i.e. is a
-     * ReplacingMergeTree variant.
-     *
-     * @param engine The target table engine.
-     * @return true for (Replicated)ReplacingMergeTree.
-     */
-    private boolean isReplacingMergeTree(DBMetadata.TABLE_ENGINE engine) {
-        if (engine == null) {
-            return false;
-        }
-        return engine.getEngine().equalsIgnoreCase(DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE.getEngine())
-                || engine.getEngine().equalsIgnoreCase(
-                        DBMetadata.TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.getEngine());
     }
 
     /**

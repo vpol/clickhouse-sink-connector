@@ -2771,7 +2771,7 @@ public class DebeziumChangeEventCapture {
                                           String configuredServerTimeZone, String ddl) throws Exception {
         // Event time in epoch seconds: the record's ts_sec (source offset) when
         // present, else source.ts_ms -- the same instant the audit row stores.
-        long tsSec = chStruct.getTsSec() > 0 ? chStruct.getTsSec() : chStruct.getTs_ms() / 1000;
+        long tsSec = chStruct.getSourceTimestampMillis() / 1000;
         if (tsSec <= 0) {
             throw new IllegalStateException(String.format(
                     "History bulk close for [%s] refused: the DDL record carries no source time "
@@ -2796,12 +2796,12 @@ public class DebeziumChangeEventCapture {
         ZoneId serverTimeZone = resolveHistoryServerTimeZone(config, configuredServerTimeZone);
 
         DBMetadata dbMetadata = new DBMetadata(config);
-        ReplicationHistoryHandler historyHandler = new ReplicationHistoryHandler(config, serverTimeZone, dbMetadata);
         Connection conn = writer.getConnection();
         for (MySqlDDLParserListenerImpl.HistoryBulkClose request : historyBulkCloses) {
             // Existence first (throws on a failed read, empty when absent), so
             // an empty column map below is a failure, never "no table".
-            if (dbMetadata.getTableEngineUsingSystemTables(conn, request.database(), request.table()).getLeft() == null) {
+            var tableEngine = dbMetadata.getTableEngineUsingSystemTables(conn, request.database(), request.table());
+            if (tableEngine.getLeft() == null) {
                 log.info("History bulk close ({}) skipped for `{}`.`{}`: the table does not exist in ClickHouse, "
                                 + "so there are no open rows to close. DDL: {}",
                         request.op(), request.database(), request.table(), ddl);
@@ -2819,8 +2819,13 @@ public class DebeziumChangeEventCapture {
                     request.op(), request.database(), request.table(), tsSec, version, ddl);
             // getInsertQueryForBulkClose quotes `database`.`table` itself from
             // the dotted form, exactly as the op=t record path passes it.
+            String engineColumns = tableEngine.getRight();
+            String deleteColumn = engineColumns != null && engineColumns.contains(",")
+                    ? engineColumns.split(",", 2)[1].trim() : IS_DELETED_COLUMN;
+            ReplicationHistoryHandler historyHandler =
+                    new ReplicationHistoryHandler(config, serverTimeZone, dbMetadata, deleteColumn);
             historyHandler.executeHistoryBulkClose(conn, request.database() + "." + request.table(),
-                    columns.containsKey(IS_DELETED_COLUMN), tsSec, version, request.op());
+                    columns.containsKey(deleteColumn), tsSec, version, request.op());
         }
     }
 

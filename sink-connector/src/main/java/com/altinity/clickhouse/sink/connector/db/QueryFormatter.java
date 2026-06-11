@@ -291,7 +291,7 @@ public class QueryFormatter {
             return "toDate32(?)";
         } else if (upperDataType.contains("DATE")) {
             return "toDate(?)";
-        } else if (upperDataType.contains("DECIMAL")) {
+        } else if (upperDataType.contains("DECIMAL") || upperDataType.contains("UUID")) {
             return "CAST(?, '" + dataType + "')";
         }
         return "?";
@@ -357,6 +357,10 @@ public class QueryFormatter {
         // Check if the data type is a string type
         // Nullable(...) and LowCardinality(...) wrap the type the value is compared as.
         String upperDataType = unwrapTypeModifiers(dataType).toUpperCase();
+        if (upperDataType.startsWith("DECIMAL")) {
+            // Bare fractional literals are parsed as Float64 and can match the wrong key.
+            return formatLiteralForSql(value, dataType);
+        }
         if (upperDataType.startsWith("STRING") || 
             upperDataType.startsWith("FIXEDSTRING") ||
             upperDataType.startsWith("ENUM") ||
@@ -437,7 +441,7 @@ public class QueryFormatter {
 
     /**
      * Returns true for columns the connector populates itself rather than
-     * copying from the source record: {@code _version}, {@code is_deleted},
+     * copying from the source record: {@code _version},
      * {@code _sign}, the replication-history validity columns, the
      * configured ReplacingMergeTree delete column, and the table's RESOLVED
      * version and sign columns (read from its engine clause, so they may
@@ -457,7 +461,8 @@ public class QueryFormatter {
                                              String versionColumn, String signColumn,
                                              boolean nameGuessedFlagsManaged) {
         return colName.equalsIgnoreCase(ClickHouseDbConstants.VERSION_COLUMN)
-                || (nameGuessedFlagsManaged && colName.equalsIgnoreCase(ClickHouseDbConstants.IS_DELETED_COLUMN))
+                || (nameGuessedFlagsManaged && (deleteColumn == null || deleteColumn.isEmpty())
+                    && colName.equalsIgnoreCase(ClickHouseDbConstants.IS_DELETED_COLUMN))
                 || (nameGuessedFlagsManaged && colName.equalsIgnoreCase(ClickHouseDbConstants.SIGN_COLUMN))
                 || colName.equalsIgnoreCase(ClickHouseDbConstants.DELETED_TIME_COLUMN)
                 || colName.equalsIgnoreCase(ClickHouseDbConstants.DELETED_FROM_TIME_COLUMN)
@@ -638,6 +643,10 @@ public class QueryFormatter {
         return sb.toString();
     }
 
+    private static String quoteIdentifier(String name) {
+        return "`" + name.replace("\\", "\\\\").replace("`", "\\`") + "`";
+    }
+
     /** A one-column primary key in the map form the composite predicate takes. */
     private static Map<String, Object> singlePrimaryKey(String columnName, Object value) {
         Map<String, Object> primaryKey = new java.util.LinkedHashMap<>();
@@ -666,7 +675,7 @@ public class QueryFormatter {
             if (predicate.length() > 0) {
                 predicate.append(" AND ");
             }
-            predicate.append("`").append(column.getKey()).append("`=")
+            predicate.append(quoteIdentifier(column.getKey())).append("=")
                     .append(formatValueForSql(column.getValue(), dataType));
         }
         return predicate.toString();
@@ -757,6 +766,27 @@ public class QueryFormatter {
                                           String binlogRecordTimestamp,
                                           long version,
                                           String serverTimeZone) {
+        return getInsertQueryForDelete(tableName, columnNameToDataTypeMap, primaryKey,
+                validToMax, binlogRecordTimestamp, version, serverTimeZone, ClickHouseDbConstants.IS_DELETED_COLUMN);
+    }
+
+    public MutablePair<String, Map<String, Integer>> getInsertQueryForDelete(String tableName,
+                                          Map<String, String> columnNameToDataTypeMap,
+                                          Map<String, Object> primaryKey,
+                                          String validToMax,
+                                          String binlogRecordTimestamp,
+                                          long version,
+                                          String serverTimeZone, String deleteColumn) {
+        return getInsertQueryForDelete(tableName, columnNameToDataTypeMap, primaryKey, validToMax,
+                binlogRecordTimestamp, version, serverTimeZone, deleteColumn, null);
+    }
+
+    public MutablePair<String, Map<String, Integer>> getInsertQueryForDelete(String tableName,
+                                          Map<String, String> columnNameToDataTypeMap,
+                                          Map<String, Object> primaryKey, String validToMax,
+                                          String binlogRecordTimestamp, long version, String serverTimeZone,
+                                          String deleteColumn, String closeId) {
+        String closeIdLiteral = closeId == null ? null : formatLiteralForSql(closeId, "String");
         StringBuilder colNamesDelimited = new StringBuilder();
         StringBuilder colNamesDelimitedForFirstSelect = new StringBuilder();
         StringBuilder colNamesDelimitedForSecondSelect = new StringBuilder();
@@ -773,7 +803,9 @@ public class QueryFormatter {
             String selectExpr;
             if (columnName.equalsIgnoreCase(ClickHouseDbConstants.DELETED_TIME_COLUMN)) {
                 selectExpr = String.format("toDateTime(%s)", binlogRecordTimestamp);
-            } else if (columnName.equalsIgnoreCase(ClickHouseDbConstants.IS_DELETED_COLUMN)) {
+            } else if (closeIdLiteral != null && columnName.equalsIgnoreCase(ClickHouseDbConstants.CLOSE_ID_COLUMN)) {
+                selectExpr = closeIdLiteral;
+            } else if (columnName.equalsIgnoreCase(deleteColumn)) {
                 selectExpr = "0";
             } else if (columnName.equalsIgnoreCase(ClickHouseDbConstants.VERSION_COLUMN)) {
                 selectExpr = String.format("%d", version);
@@ -791,9 +823,11 @@ public class QueryFormatter {
                 selectExpr = String.format("toDateTime(%s)", binlogRecordTimestamp);
             } else if (columnName.equalsIgnoreCase(ClickHouseDbConstants.DELETED_TIME_COLUMN)) {
                 selectExpr = String.format("toDateTime(%s)", validToMax);
+            } else if (closeIdLiteral != null && columnName.equalsIgnoreCase(ClickHouseDbConstants.CLOSE_ID_COLUMN)) {
+                selectExpr = "''";
             } else if (columnName.equalsIgnoreCase(ClickHouseDbConstants.OPERATION_COLUMN)) {
                 selectExpr = "'D'";
-            } else if (columnName.equalsIgnoreCase(ClickHouseDbConstants.IS_DELETED_COLUMN)) {
+            } else if (columnName.equalsIgnoreCase(deleteColumn)) {
                 selectExpr = "1";
             } else if (columnName.equalsIgnoreCase(ClickHouseDbConstants.VERSION_COLUMN)) {
                 // The event's own version, not version + 1 (see the javadoc above).
@@ -811,18 +845,20 @@ public class QueryFormatter {
         String primaryKeyPredicate = formatPrimaryKeyPredicate(tableName, columnNameToDataTypeMap, primaryKey);
         String tableWithBackTicks = "`" + tableName + "`";
         String isDeletedCondition = columnNameToDataTypeMap.containsKey(
-                ClickHouseDbConstants.IS_DELETED_COLUMN) ? " AND `is_deleted` = 0" : "";
+                deleteColumn) ? " AND " + quoteIdentifier(deleteColumn) + " = 0" : "";
 
         String whereClause = String.format("WHERE %s AND `_valid_to` = toDateTime(%s)%s",
                 primaryKeyPredicate, validToMax, isDeletedCondition);
 
         String query = String.format(
-            "INSERT INTO %s(%s) SELECT %s FROM %s FINAL %s UNION ALL SELECT %s FROM %s FINAL %s",
+            "INSERT INTO %s(%s) SELECT %s FROM %s FINAL %s%s UNION ALL SELECT %s FROM %s FINAL %s",
             tableWithBackTicks,
             colNamesDelimited,
             colNamesDelimitedForFirstSelect,
             tableWithBackTicks,
             whereClause,
+            missingHistoryClose(tableWithBackTicks, primaryKeyPredicate, binlogRecordTimestamp,
+                    isDeletedCondition, closeIdLiteral),
             colNamesDelimitedForSecondSelect,
             tableWithBackTicks,
             whereClause
@@ -908,7 +944,32 @@ public class QueryFormatter {
                                           ClickHouseConverter.CDC_OPERATION cdcOperation,
                                           String serverTimeZone,
                                           boolean keyChanged) {
+        return getInsertQueryForUpdate(tableName, columnNameToDataTypeMap, primaryKey,
+                validToMax, binlogRecordTimestamp, version, cdcOperation, serverTimeZone, keyChanged,
+                ClickHouseDbConstants.IS_DELETED_COLUMN);
+    }
 
+    public MutablePair<String, Map<String, Integer>> getInsertQueryForUpdate(String tableName,
+                                          Map<String, String> columnNameToDataTypeMap,
+                                          Map<String, Object> primaryKey,
+                                          String validToMax,
+                                          String binlogRecordTimestamp,
+                                          long version,
+                                          ClickHouseConverter.CDC_OPERATION cdcOperation,
+                                          String serverTimeZone,
+                                          boolean keyChanged, String deleteColumn) {
+        return getInsertQueryForUpdate(tableName, columnNameToDataTypeMap, primaryKey, validToMax,
+                binlogRecordTimestamp, version, cdcOperation, serverTimeZone, keyChanged, deleteColumn, null);
+    }
+
+    public MutablePair<String, Map<String, Integer>> getInsertQueryForUpdate(String tableName,
+                                          Map<String, String> columnNameToDataTypeMap,
+                                          Map<String, Object> primaryKey, String validToMax,
+                                          String binlogRecordTimestamp, long version,
+                                          ClickHouseConverter.CDC_OPERATION cdcOperation, String serverTimeZone,
+                                          boolean keyChanged, String deleteColumn, String closeId) {
+
+        String closeIdLiteral = closeId == null ? null : formatLiteralForSql(closeId, "String");
         StringBuilder colNamesDelimited = new StringBuilder();
         StringBuilder colNamesDelimitedForCloseSelect = new StringBuilder();
         StringBuilder colNamesDelimitedForAfterSelect = new StringBuilder();
@@ -934,7 +995,9 @@ public class QueryFormatter {
                 // CLOSE the record by setting _valid_to to binlog timestamp (not now())
                 // Using binlog timestamp ensures _valid_to matches the next record's _valid_from
                 selectExpr = String.format("toDateTime(%s)", binlogRecordTimestamp);
-            } else if (columnName.equalsIgnoreCase(ClickHouseDbConstants.IS_DELETED_COLUMN)) {
+            } else if (closeIdLiteral != null && columnName.equalsIgnoreCase(ClickHouseDbConstants.CLOSE_ID_COLUMN)) {
+                selectExpr = closeIdLiteral;
+            } else if (columnName.equalsIgnoreCase(deleteColumn)) {
                 // Keep is_deleted = 0 (this is historical, not deleted)
                 selectExpr = String.format("0 as `%s`", columnName);
             } else if (columnName.equalsIgnoreCase(ClickHouseDbConstants.VERSION_COLUMN)) {
@@ -963,13 +1026,15 @@ public class QueryFormatter {
                 // New record is open-ended (valid until max time)
                 selectExpr = "toDateTime(?) as `" + columnName + "`";
                 colNameToIndexMap.put(columnName, parameterIndex++);
+            } else if (closeIdLiteral != null && columnName.equalsIgnoreCase(ClickHouseDbConstants.CLOSE_ID_COLUMN)) {
+                selectExpr = "'' as `" + columnName + "`";
             } else if (columnName.equalsIgnoreCase(ClickHouseDbConstants.VERSION_COLUMN)) {
                 // HARDCODE the event's version (NOT version + 1, see the javadoc):
                 // it exceeds the previous open row's version because that row is
                 // from an earlier event (Invariant I2).
                 selectExpr = String.format("%d as `%s`", version, columnName);
                 // NO parameter binding - hardcoded in SQL
-            } else if (columnName.equalsIgnoreCase(ClickHouseDbConstants.IS_DELETED_COLUMN)) {
+            } else if (columnName.equalsIgnoreCase(deleteColumn)) {
                 // HARDCODE is_deleted = 0 for new active record
                 selectExpr = String.format("0 as `%s`", columnName);
                 // NO parameter binding - hardcoded in SQL
@@ -1000,7 +1065,9 @@ public class QueryFormatter {
                 } else if (columnName.equalsIgnoreCase(ClickHouseDbConstants.DELETED_TIME_COLUMN)) {
                     // Open sorting key of the old primary key
                     selectExpr = String.format("toDateTime(%s) as `%s`", validToMax, columnName);
-                } else if (columnName.equalsIgnoreCase(ClickHouseDbConstants.IS_DELETED_COLUMN)) {
+                } else if (closeIdLiteral != null && columnName.equalsIgnoreCase(ClickHouseDbConstants.CLOSE_ID_COLUMN)) {
+                    selectExpr = "'' as `" + columnName + "`";
+                } else if (columnName.equalsIgnoreCase(deleteColumn)) {
                     // Mark as deleted (is_deleted = 1)
                     selectExpr = String.format("1 as `%s`", columnName);
                 } else if (columnName.equalsIgnoreCase(ClickHouseDbConstants.OPERATION_COLUMN)) {
@@ -1029,7 +1096,7 @@ public class QueryFormatter {
 
         // Build is_deleted condition only if the column exists in the table
         String isDeletedCondition = columnNameToDataTypeMap.containsKey(
-                ClickHouseDbConstants.IS_DELETED_COLUMN) ? " AND `is_deleted` = 0" : "";
+                deleteColumn) ? " AND " + quoteIdentifier(deleteColumn) + " = 0" : "";
 
         // The open-row predicate at the before key, shared by every table-reading SELECT
         String openRowClause = String.format("FROM %s FINAL WHERE %s AND `_valid_to` = toDateTime(%s)%s",
@@ -1041,7 +1108,9 @@ public class QueryFormatter {
         // 3. Key change only: delete marker at the old key (FROM table, same WHERE)
         StringBuilder query = new StringBuilder();
         query.append(String.format("INSERT INTO %s(%s) ", tableWithBackTicks, colNamesDelimited));
-        query.append(String.format("SELECT %s %s ", colNamesDelimitedForCloseSelect, openRowClause));
+        query.append(String.format("SELECT %s %s%s ", colNamesDelimitedForCloseSelect, openRowClause,
+                missingHistoryClose(tableWithBackTicks, primaryKeyPredicate, binlogRecordTimestamp,
+                        isDeletedCondition, closeIdLiteral)));
         query.append("UNION ALL ");
         query.append(String.format("SELECT %s", colNamesDelimitedForAfterSelect));  // NO FROM clause - uses parameters
         if (keyChanged) {
@@ -1053,6 +1122,19 @@ public class QueryFormatter {
         response.left = query.toString();
         response.right = colNameToIndexMap;
         return response;
+    }
+
+    /** A replay can see a newer open row; keep the original live close at the destination key. */
+    private static String missingHistoryClose(String table, String primaryKeyPredicate,
+                                              String timestamp, String liveCondition,
+                                              String closeIdLiteral) {
+        return String.format(" AND NOT EXISTS (SELECT 1 FROM %s FINAL WHERE %s "
+                        + "AND `_valid_to` = toDateTime(%s)%s%s)",
+                table, primaryKeyPredicate, timestamp, liveCondition, closeIdCondition(closeIdLiteral));
+    }
+
+    private static String closeIdCondition(String closeIdLiteral) {
+        return closeIdLiteral == null ? "" : " AND `_close_id` = " + closeIdLiteral;
     }
 
     /**
@@ -1072,9 +1154,9 @@ public class QueryFormatter {
      *   FROM t FINAL WHERE &lt;same predicate&gt;
      * </pre>
      *
-     * <p>Column-list agnostic on purpose: {@code SELECT * REPLACE} keeps the table's
-     * column order, so the positional INSERT is safe and the caller needs no column
-     * map. There is no primary-key predicate: every open row is closed. When the
+     * <p>{@code SELECT * REPLACE} keeps the table's column order. The source key
+     * columns are needed only to avoid replacing a close that already exists.
+     * The marker SELECT still covers every open row. When the
      * table has no {@code is_deleted} column the {@code 1 AS is_deleted} replacement
      * and the predicate conjunct are omitted. The statement only INSERTS: nothing is
      * destroyed. Every row carries the ONE version {@code version} of the event
@@ -1082,7 +1164,8 @@ public class QueryFormatter {
      * {@code (pk, sentinel)} where they beat the earlier-event open rows (I2).</p>
      *
      * @param qualifiedTable       {@code database.table}
-     * @param hasIsDeletedColumn   whether the table carries {@code is_deleted}
+     * @param sourceKeyColumns     sorting-key columns other than {@code _valid_to}
+     * @param deleteColumn         the resolved delete column, or null
      * @param validToMax           the open-row sentinel as unix epoch seconds (Spec 12.04 section 3.5)
      * @param binlogRecordTimestamp the event time as unix epoch seconds; no zone is involved
      * @param version              the event's version, shared by every emitted row
@@ -1090,27 +1173,45 @@ public class QueryFormatter {
      * @param serverTimeZone       unused on this path since the literals became epoch-exact; kept for signature stability
      * @return the statement; it binds no parameters
      */
-    public String getInsertQueryForBulkClose(String qualifiedTable, boolean hasIsDeletedColumn,
+    public String getInsertQueryForBulkClose(String qualifiedTable, List<String> sourceKeyColumns, String deleteColumn,
                                              String validToMax, String binlogRecordTimestamp,
                                              long version, String operationCode, String serverTimeZone) {
+        return getInsertQueryForBulkClose(qualifiedTable, sourceKeyColumns, deleteColumn,
+                validToMax, binlogRecordTimestamp, version, operationCode, serverTimeZone, null);
+    }
+
+    public String getInsertQueryForBulkClose(String qualifiedTable, List<String> sourceKeyColumns, String deleteColumn,
+                                             String validToMax, String binlogRecordTimestamp, long version,
+                                             String operationCode, String serverTimeZone, String closeId) {
         String table = quoteQualifiedTable(qualifiedTable);
+        String closeIdLiteral = closeId == null ? null : formatLiteralForSql(closeId, "String");
         String eventTime = String.format("toDateTime(%s)", binlogRecordTimestamp);
-        String openRowPredicate = String.format("WHERE `_valid_to` = toDateTime(%s)%s",
-                validToMax, hasIsDeletedColumn ? " AND `is_deleted` = 0" : "");
+        String liveCondition = deleteColumn == null ? "" : " AND " + quoteIdentifier(deleteColumn) + " = 0";
+        // Qualify the input columns so WHERE reads the stored values, not the REPLACE aliases.
+        String openLiveCondition = deleteColumn == null ? "" : " AND open_row." + quoteIdentifier(deleteColumn) + " = 0";
+        String openRowPredicate = String.format("WHERE open_row.`_valid_to` = toDateTime(%s)%s",
+                validToMax, openLiveCondition);
+        String key = "tuple(" + String.join(", ", sourceKeyColumns.stream().map(QueryFormatter::quoteIdentifier).toList()) + ")";
+        String missingClose = String.format(" AND %s NOT IN (SELECT %s FROM %s FINAL WHERE `_valid_to` = %s%s%s)",
+                key, key, table, eventTime, liveCondition, closeIdCondition(closeIdLiteral));
 
         // Close row: the open version, ended at the event time
         String closeReplace = String.format("%s AS `%s`, %d AS `%s`",
                 eventTime, ClickHouseDbConstants.DELETED_TIME_COLUMN, version, ClickHouseDbConstants.VERSION_COLUMN);
+        if (closeIdLiteral != null) {
+            closeReplace += ", " + closeIdLiteral + " AS `_close_id`";
+        }
         // Delete marker: at the open sorting key, deleted, starting at the event time
         String markerReplace = String.format("%s AS `%s`, %s'%s' AS `%s`, %d AS `%s`",
                 eventTime, ClickHouseDbConstants.DELETED_FROM_TIME_COLUMN,
-                hasIsDeletedColumn ? "1 AS `" + ClickHouseDbConstants.IS_DELETED_COLUMN + "`, " : "",
+                deleteColumn != null ? "1 AS " + quoteIdentifier(deleteColumn) + ", " : "",
                 operationCode, ClickHouseDbConstants.OPERATION_COLUMN,
                 version, ClickHouseDbConstants.VERSION_COLUMN);
 
         return String.format(
-                "INSERT INTO %s SELECT * REPLACE (%s) FROM %s FINAL %s UNION ALL SELECT * REPLACE (%s) FROM %s FINAL %s",
-                table, closeReplace, table, openRowPredicate, markerReplace, table, openRowPredicate);
+                "INSERT INTO %s SELECT * REPLACE (%s) FROM %s AS open_row FINAL %s%s "
+                        + "UNION ALL SELECT * REPLACE (%s) FROM %s AS open_row FINAL %s",
+                table, closeReplace, table, openRowPredicate, missingClose, markerReplace, table, openRowPredicate);
     }
 
     /** {@code database.table} as {@code `database`.`table`}; a bare name as {@code `table`}. */

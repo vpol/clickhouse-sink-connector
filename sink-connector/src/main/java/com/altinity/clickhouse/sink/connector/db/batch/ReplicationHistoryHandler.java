@@ -3,21 +3,24 @@ package com.altinity.clickhouse.sink.connector.db.batch;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables;
 import com.altinity.clickhouse.sink.connector.common.SnowFlakeId;
-import com.altinity.clickhouse.sink.connector.common.TimeZoneResolver;
 import com.altinity.clickhouse.sink.connector.converters.ClickHouseConverter;
+import com.altinity.clickhouse.sink.connector.converters.ClickHouseDataTypeMapper;
 import com.altinity.clickhouse.sink.connector.converters.DebeziumConverter;
+import com.altinity.clickhouse.sink.connector.db.ClickHouseDbConstants;
 import com.altinity.clickhouse.sink.connector.db.DBMetadata;
 import com.altinity.clickhouse.sink.connector.db.QueryFormatter;
 import com.altinity.clickhouse.sink.connector.metadata.DataTypeRange;
 import com.altinity.clickhouse.sink.connector.model.ClickHouseStruct;
 import com.clickhouse.data.ClickHouseDataType;
 import com.google.common.annotations.VisibleForTesting;
+import io.debezium.data.VariableScaleDecimal;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.time.ZoneId;
@@ -49,6 +52,9 @@ public class ReplicationHistoryHandler {
     private final DBMetadata dbMetadata;
     private final ZoneId sourceTimeZone;
     private final ZoneId serverTimeZone;
+    private final String deleteColumn;
+    private final DebeziumConverter.RangePolicy rangePolicy;
+    private final boolean postgresCloseKeys;
     /**
      * {@code snowflake.id}: how {@link ClickHouseStruct#calculateVersion(boolean)}
      * derives a version that the standard INSERT path has not derived yet. The
@@ -75,16 +81,25 @@ public class ReplicationHistoryHandler {
      * @param dbMetadata Shared database metadata (e.g. same instance as {@code PreparedStatementExecutor}'s batch metadata)
      */
     public ReplicationHistoryHandler(ClickHouseSinkConnectorConfig config, ZoneId serverTimeZone, DBMetadata dbMetadata) {
+        this(config, serverTimeZone, dbMetadata,
+                config.originals().containsKey(ClickHouseSinkConnectorConfigVariables.REPLACING_MERGE_TREE_DELETE_COLUMN.toString())
+                        ? config.getString(ClickHouseSinkConnectorConfigVariables.REPLACING_MERGE_TREE_DELETE_COLUMN.toString())
+                        : ClickHouseDbConstants.IS_DELETED_COLUMN);
+    }
+
+    /** Uses the table engine's resolved delete column. */
+    public ReplicationHistoryHandler(ClickHouseSinkConnectorConfig config, ZoneId serverTimeZone,
+                                     DBMetadata dbMetadata, String deleteColumn) {
         this.queryFormatter = new QueryFormatter();
         this.dbMetadata = dbMetadata;
+        this.deleteColumn = deleteColumn == null || deleteColumn.isEmpty()
+                ? ClickHouseDbConstants.IS_DELETED_COLUMN : deleteColumn;
 
-        // Spec 07.03 section 3.1.6: an unset database.connectionTimeZone is the default zone, never UTC. An invalid
-        // value throws here (TimeZoneResolver), as it does at validation.
-        this.sourceTimeZone = TimeZoneResolver.effective(TimeZoneResolver.SOURCE_CONNECTION_TIMEZONE,
-                config.getString(ClickHouseSinkConnectorConfigVariables.SOURCE_DATETIME_TIMEZONE.toString()),
-                TimeZoneResolver.Kind.SOURCE).zone();
+        this.sourceTimeZone = ClickHouseDataTypeMapper.resolveSourceTimeZone(config);
         this.serverTimeZone = serverTimeZone;
+        this.rangePolicy = DebeziumConverter.RangePolicy.of(config, null);
         this.useSnowflakeId = config.getBoolean(ClickHouseSinkConnectorConfigVariables.SNOWFLAKE_ID.toString());
+        this.postgresCloseKeys = config.usesPostgresHistoryCloseIds();
     }
 
     /**
@@ -100,13 +115,14 @@ public class ReplicationHistoryHandler {
         this.dbMetadata = dbMetadata;
         this.sourceTimeZone = ZoneId.of("UTC");
         this.serverTimeZone = ZoneId.of("UTC");
+        this.rangePolicy = DebeziumConverter.RangePolicy.CLAMP;
         this.useSnowflakeId = false;
+        this.deleteColumn = ClickHouseDbConstants.IS_DELETED_COLUMN;
+        this.postgresCloseKeys = false;
     }
 
     /**
-     * Renders an epoch-seconds instant as the {@code DateTime} literal text the
-     * history statements embed: converted "without timezone adjustment" from the
-     * source timezone to the server timezone (Spec 12.03 section 3.6).
+     * Renders the epoch seconds used in history boundary expressions (Spec 12.03 section 3.6).
      */
     private String serverDateTime(long epochSeconds) {
         // Epoch-exact (Spec 12.04 section 3.5): the instant is passed to ClickHouse as a
@@ -277,7 +293,7 @@ public class ReplicationHistoryHandler {
             }
             tsMs = effectiveTs - 1;
         } else {
-            tsMs = record.getTs_ms();
+            tsMs = record.getTs_ms() > 0 ? record.getTs_ms() : record.getSourceTimestampMillis();
             discriminator = record.getVersion() & SNOWFLAKE_DISCRIMINATOR_MASK;
         }
         if (tsMs <= SnowFlakeId.SNOWFLAKE_EPOCH) {
@@ -312,12 +328,9 @@ public class ReplicationHistoryHandler {
      *         image, or no derivable version
      */
     public UpdateQueryParams buildUpdateQueryParams(ClickHouseStruct record) {
-        // Convert epoch seconds to date strings
+        // History validity boundaries use epoch seconds.
         String validToMax = openRowSentinel();
-        // effectiveEventTimestampSeconds() resolves ts_sec -> ts_ms -> debezium_ts_ms: the
-        // Kafka Connect path never populates source.ts_sec, and serverDateTime(-1) rendered the
-        // close row's _valid_to as epoch 0 -- 1970-01-01 -- with no error.
-        String binlogRecordTimestamp = serverDateTime(record.effectiveEventTimestampSeconds());
+        String binlogRecordTimestamp = serverDateTime(record.getSourceTimestampMillis() / 1000);
 
         // The record's standard version, shared by every row this event emits.
         long version = resolveVersion(record);
@@ -342,11 +355,12 @@ public class ReplicationHistoryHandler {
         Map<String, Object> primaryKey = new LinkedHashMap<>();
         boolean keyChanged = false;
         for (String column : primaryKeyColumns) {
-            Object beforeValue = closeImage.get(column);
+            Object beforeValue = historyKeyValue(closeImage, column);
+            Object afterValue = historyKeyValue(afterImage, column);
+            boolean sameValue = beforeValue instanceof BigDecimal before && afterValue instanceof BigDecimal after
+                    ? before.compareTo(after) == 0 : Objects.deepEquals(beforeValue, afterValue);
+            keyChanged |= !sameValue;
             primaryKey.put(column, beforeValue);
-            if (!Objects.equals(beforeValue, afterImage.get(column))) {
-                keyChanged = true;
-            }
         }
 
         return new UpdateQueryParams(
@@ -357,6 +371,19 @@ public class ReplicationHistoryHandler {
                 keyChanged,
                 record.getCdcOperation()
         );
+    }
+
+    private Object historyKeyValue(Struct image, String column) {
+        Field field = image.schema().field(column);
+        if (field == null || image.getWithoutDefault(column) == null) {
+            throw new IllegalArgumentException("Missing replication history primary-key value for " + column);
+        }
+        Object value = image.getWithoutDefault(column);
+        if (VariableScaleDecimal.LOGICAL_NAME.equals(field.schema().name())) {
+            BigDecimal decimal = ClickHouseDataTypeMapper.variableScaleDecimalValue((Struct) value);
+            return new DebeziumConverter.BigDecimalConverter().truncate(decimal, rangePolicy);
+        }
+        return value;
     }
 
     /**
@@ -373,7 +400,11 @@ public class ReplicationHistoryHandler {
             List<Field> fields,
             Map<String, String> columnToDataTypeMap,
             UpdateQueryParams params) {
+        return generateUpdateQuery(tableName, columnToDataTypeMap, params, null);
+    }
 
+    private MutablePair<String, Map<String, Integer>> generateUpdateQuery(
+            String tableName, Map<String, String> columnToDataTypeMap, UpdateQueryParams params, String closeId) {
         return queryFormatter.getInsertQueryForUpdate(
                 tableName,
                 columnToDataTypeMap,
@@ -383,7 +414,9 @@ public class ReplicationHistoryHandler {
                 params.getVersion(),
                 params.getCdcOperation(),
                 serverTimeZone.getId(),
-                params.isKeyChanged()
+                params.isKeyChanged(),
+                deleteColumn,
+                closeId
         );
     }
 
@@ -400,7 +433,11 @@ public class ReplicationHistoryHandler {
             String tableName,
             Map<String, String> columnToDataTypeMap,
             UpdateQueryParams params) {
+        return generateDeleteQuery(tableName, columnToDataTypeMap, params, null);
+    }
 
+    private MutablePair<String, Map<String, Integer>> generateDeleteQuery(
+            String tableName, Map<String, String> columnToDataTypeMap, UpdateQueryParams params, String closeId) {
         return queryFormatter.getInsertQueryForDelete(
                 tableName,
                 columnToDataTypeMap,
@@ -408,7 +445,9 @@ public class ReplicationHistoryHandler {
                 params.getValidToMax(),
                 params.getBinlogRecordTimestamp(),
                 params.getVersion(),
-                serverTimeZone.getId()
+                serverTimeZone.getId(),
+                deleteColumn,
+                closeId
         );
     }
 
@@ -444,21 +483,23 @@ public class ReplicationHistoryHandler {
 
         // Build query parameters from the record
         UpdateQueryParams params = buildUpdateQueryParams(record);
+        String closeId = closeIdFor(record, columnToDataTypeMap);
 
         final String insertQuery;
         final Map<String, Integer> queryColumnIndexMap;
 
         if (isDelete) {
-            MutablePair<String, Map<String, Integer>> queryResult = generateDeleteQuery(tableName, columnToDataTypeMap, params);
+            MutablePair<String, Map<String, Integer>> queryResult =
+                    generateDeleteQuery(tableName, columnToDataTypeMap, params, closeId);
 
             insertQuery = queryResult.left;
             queryColumnIndexMap = queryResult.right;
         } else {
             MutablePair<String, Map<String, Integer>> queryResult = generateUpdateQuery(
                     tableName,
-                    record.getAfterModifiedFields(),
                     columnToDataTypeMap,
-                    params
+                    params,
+                    closeId
             );
             insertQuery = queryResult.left;
             queryColumnIndexMap = queryResult.right;
@@ -480,7 +521,8 @@ public class ReplicationHistoryHandler {
                         config,
                         columnToDataTypeMap,
                         engine,
-                        tableName
+                        tableName,
+                        true
                 );
             }
 
@@ -498,6 +540,22 @@ public class ReplicationHistoryHandler {
             log.debug("Replication history {} executed successfully for table: {}", isDelete ? "delete" : "update", tableName);
             return batchResult.length > 0;
         }
+    }
+
+    String closeIdFor(ClickHouseStruct record, Map<String, String> columns) {
+        if (!postgresCloseKeys || !columns.containsKey(ClickHouseDbConstants.CLOSE_ID_COLUMN)) {
+            return null;
+        }
+        Struct after = record.getAfterStruct();
+        if (after != null && after.schema().field(ClickHouseDbConstants.CLOSE_ID_COLUMN) != null) {
+            throw new IllegalStateException("Source column " + ClickHouseDbConstants.CLOSE_ID_COLUMN
+                    + " conflicts with PostgreSQL history metadata");
+        }
+        return record.postgresHistoryCloseId();
+    }
+
+    boolean hasDeleteColumn(Map<String, String> columns) {
+        return columns.containsKey(deleteColumn);
     }
 
     /**
@@ -519,13 +577,30 @@ public class ReplicationHistoryHandler {
     public void executeHistoryBulkClose(Connection conn, String qualifiedTable, boolean hasIsDeletedColumn,
                                         long tsSec, long version, ClickHouseConverter.CDC_OPERATION op)
             throws Exception {
+        executeHistoryBulkClose(conn, qualifiedTable, hasIsDeletedColumn, tsSec, version, op, null);
+    }
+
+    void executeHistoryBulkClose(Connection conn, String qualifiedTable, boolean hasIsDeletedColumn,
+                                 long tsSec, long version, ClickHouseConverter.CDC_OPERATION op, String closeId)
+            throws Exception {
         if (version <= 0) {
             throw new IllegalStateException(String.format(
                     "History bulk close of %s refused: version %d is not a derivable event version "
                             + "(Spec 02.05 section 3.2)", qualifiedTable, version));
         }
-        String query = queryFormatter.getInsertQueryForBulkClose(qualifiedTable, hasIsDeletedColumn,
-                openRowSentinel(), serverDateTime(tsSec), version, op.getOperation(), serverTimeZone.getId());
+        String[] target = qualifiedTable.split("\\.", 2);
+        List<String> sortingKey = dbMetadata.getSortingKeyColumns(conn, target[0], target[1]);
+        List<String> sourceKey = sortingKey.stream()
+                .filter(column -> !ClickHouseDbConstants.DELETED_TIME_COLUMN.equals(column))
+                .filter(column -> closeId == null || !ClickHouseDbConstants.CLOSE_ID_COLUMN.equals(column)).toList();
+        if (sourceKey.isEmpty() || !sortingKey.contains(ClickHouseDbConstants.DELETED_TIME_COLUMN)
+                || (closeId != null && !sortingKey.contains(ClickHouseDbConstants.CLOSE_ID_COLUMN))) {
+            throw new IllegalStateException("Cannot identify the closed history keys of " + qualifiedTable
+                    + ": expected a source key and _valid_to in the sorting key");
+        }
+        String query = queryFormatter.getInsertQueryForBulkClose(qualifiedTable, sourceKey,
+                hasIsDeletedColumn ? deleteColumn : null,
+                openRowSentinel(), serverDateTime(tsSec), version, op.getOperation(), serverTimeZone.getId(), closeId);
 
         log.debug("Executing replication history bulk close ({}) query: {}", op, query);
 

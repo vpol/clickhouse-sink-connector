@@ -103,6 +103,31 @@ public class DbWriterTest {
     }
 
     @Test
+    public void generatedMetadataSurvivesRefresh() throws SQLException {
+        var config = new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(Map.of(
+                "connector.class", "io.debezium.connector.postgresql.PostgresConnector",
+                "replacingmergetree.delete.column", "_is_deleted")));
+        Connection connection = writer.getConnection();
+        try (var statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE employees.generated_flags (id UInt32, "
+                    + "_version UInt64 MATERIALIZED toUnixTimestamp64Nano(now64(9)), "
+                    + "is_deleted UInt8 MATERIALIZED 0) ENGINE=ReplacingMergeTree(_version) ORDER BY id");
+            statement.execute("CREATE TABLE employees.plain_flags (id UInt32, "
+                    + "_version UInt64, is_deleted UInt8 DEFAULT 0) ENGINE=ReplacingMergeTree(_version) ORDER BY id");
+        }
+        for (String table : List.of("generated_flags", "plain_flags")) {
+            DbWriter target = new DbWriter(clickHouseContainer.getHost(), clickHouseContainer.getFirstMappedPort(),
+                    "employees", table, clickHouseContainer.getUsername(), clickHouseContainer.getPassword(),
+                    config, null, connection);
+            String expected = table.equals("generated_flags") ? "is_deleted" : null;
+            Assert.assertEquals(expected, target.getReplacingMergeTreeDeleteColumn());
+            Assert.assertTrue(target.getColumnNameToDataTypeMap().keySet().containsAll(List.of("_version", "is_deleted")));
+            target.updateColumnNameToDataTypeMap();
+            Assert.assertEquals(expected, target.getReplacingMergeTreeDeleteColumn());
+        }
+    }
+
+    @Test
     public void testGetConnectionUrl() {
 
         String hostName = "remoteClickHouse";

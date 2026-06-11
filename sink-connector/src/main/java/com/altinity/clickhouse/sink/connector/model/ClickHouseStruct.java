@@ -924,6 +924,26 @@ public class ClickHouseStruct {
     }
 
     /**
+     * Identifies a PostgreSQL close event from durable WAL coordinates (Spec 12.03 §7.1).
+     * The embedded sink's delivery sequence and replication slot are outside the identity.
+     */
+    public String postgresHistoryCloseId() {
+        SourceRecord record = sourceRecord == null ? null : sourceRecord.value();
+        if (lsn > 0 && record != null && record.value() instanceof Struct envelope
+                && envelope.schema().field(SOURCE) != null) {
+            Struct source = envelope.getStruct(SOURCE);
+            String stream = source == null || source.schema().field("name") == null ? null : source.getString("name");
+            if (stream != null && !stream.isBlank()) {
+                // An UPDATE or DELETE of a heap tuple has its own WAL record.
+                // Debezium's transaction ordinal can restart on a partial rewind.
+                return "pg:" + stream + ":" + lsn;
+            }
+        }
+        throw new IllegalStateException("Cannot identify PostgreSQL history close for " + topic
+                + ": expected source name and WAL LSN");
+    }
+
+    /**
      * Converts a Kafka Connect Struct to a Map for JSON serialization.
      *
      * @param struct The Kafka Connect Struct to convert
@@ -1124,6 +1144,27 @@ public class ClickHouseStruct {
         } catch (Exception e) {
             log.error("Error parsing ts_sec from sourceOffset", e);
         }
+    }
+
+    /**
+     * Timestamp used for temporal validity boundaries. MySQL provides ts_sec;
+     * PostgreSQL provides source.ts_ms instead. Snapshots can have a zero source
+     * timestamp, in which case the envelope's snapshot-read timestamp is used.
+     */
+    public long getSourceTimestampMillis() {
+        if (tsSec > 0) {
+            return tsSec * 1000;
+        }
+        if (ts_ms > 0) {
+            return ts_ms;
+        }
+        if (debezium_ts_ms > 0) {
+            return debezium_ts_ms;
+        }
+        if (timestamp != null && timestamp > 0) {
+            return timestamp;
+        }
+        throw new IllegalStateException("Cannot derive timestamp for replication history");
     }
 
     /**

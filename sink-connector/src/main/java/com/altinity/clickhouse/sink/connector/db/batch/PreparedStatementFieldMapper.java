@@ -14,6 +14,7 @@ import com.altinity.clickhouse.sink.connector.model.KafkaMetaData;
 import com.clickhouse.data.ClickHouseColumn;
 import com.clickhouse.data.ClickHouseDataType;
 import com.google.common.annotations.VisibleForTesting;
+import io.debezium.data.VariableScaleDecimal;
 import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
@@ -22,6 +23,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.sql.PreparedStatement;
+import java.math.BigDecimal;
 import java.sql.Types;
 import java.time.ZoneId;
 import java.util.HashMap;
@@ -60,8 +62,12 @@ public class PreparedStatementFieldMapper {
      * @return true when the column is intentionally not a bind parameter
      */
     static boolean isUnboundByDesign(String columnName) {
+        return isUnboundByDesign(columnName, IS_DELETED_COLUMN);
+    }
+
+    static boolean isUnboundByDesign(String columnName, String deleteColumn) {
         return VERSION_COLUMN.equalsIgnoreCase(columnName)
-                || IS_DELETED_COLUMN.equalsIgnoreCase(columnName)
+                || (deleteColumn != null && deleteColumn.equalsIgnoreCase(columnName))
                 || OPERATION_COLUMN.equalsIgnoreCase(columnName)
                 || SIGN_COLUMN.equalsIgnoreCase(columnName);
     }
@@ -437,6 +443,22 @@ public class PreparedStatementFieldMapper {
                                         ClickHouseSinkConnectorConfig config,
                                         Map<String, String> columnNameToDataTypeMap,
                                         DBMetadata.TABLE_ENGINE engine, String tableName) throws Exception {
+        insertPreparedStatement(columnNameToIndexMap, ps, fields, record, struct, beforeSection,
+                config, columnNameToDataTypeMap, engine, tableName, false);
+    }
+
+    /**
+     * For INSERT SELECT expressions, bind decimals as strings inside the formatter's
+     * explicit CAST. Bare decimal JDBC literals are parsed as Float64 by ClickHouse.
+     * Ordinary row inserts retain their native decimal binding.
+     */
+    public void insertPreparedStatement(Map<String, Integer> columnNameToIndexMap,
+                                        PreparedStatement ps, List<Field> fields,
+                                        ClickHouseStruct record, Struct struct, boolean beforeSection,
+                                        ClickHouseSinkConnectorConfig config,
+                                        Map<String, String> columnNameToDataTypeMap,
+                                        DBMetadata.TABLE_ENGINE engine, String tableName,
+                                        boolean decimalExpressions) throws Exception {
 
         // Iterate through the column names and map the values to their indices in the prepared statement.
         for (Map.Entry<String, String> entry : columnNameToDataTypeMap.entrySet()) {
@@ -464,7 +486,7 @@ public class PreparedStatementFieldMapper {
                 // expected and must not be reported as an error -- on a busy
                 // history-mode connector that logged tens of thousands of
                 // spurious ERROR lines and buried the real ones.
-                if (isUnboundByDesign(colName)) {
+                if (isUnboundByDesign(colName, replacingMergeTreeDeleteColumn)) {
                     log.debug("Column {} is emitted as a SQL literal; no parameter binding required.", colName);
                 } else if (!recordCarries(fields, colName)) {
                     // The record does not carry this column, so createColumns
@@ -667,6 +689,17 @@ public class PreparedStatementFieldMapper {
             ClickHouseDataTypeMapper.reportFractionTruncation(value, schemaName, binding.column, rangePolicy);
             // Spec 07.12: a text value whose trailing NUL would read back as FixedString padding is reported before the bind.
             ClickHouseDataTypeMapper.reportFixedStringNul(value, binding.column, rangePolicy);
+            if (decimalExpressions && entry.getValue().toUpperCase(java.util.Locale.ROOT).contains("DECIMAL")) {
+                BigDecimal decimal = value instanceof BigDecimal number ? number : null;
+                if (VariableScaleDecimal.LOGICAL_NAME.equals(schemaName) && value instanceof Struct variableScale) {
+                    BigDecimal decoded = ClickHouseDataTypeMapper.variableScaleDecimalValue(variableScale);
+                    decimal = new DebeziumConverter.BigDecimalConverter().truncate(decoded, rangePolicy);
+                }
+                if (decimal != null) {
+                    ps.setString(index, decimal.toPlainString());
+                    continue;
+                }
+            }
             // Spec 07.11: the field's schema parameters carry the propagated source type, which
             // lets convert(...) report a BIGINT UNSIGNED value at or above 2^63 once, before the bind.
             if (!ClickHouseDataTypeMapper.convert(type, schemaName, value, index, ps, config, chDataType,
@@ -855,6 +888,11 @@ public class PreparedStatementFieldMapper {
         if (!config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())) {
             return;
         }
+        // Ordinary open-row INSERTs omit _close_id so ClickHouse stores the empty String default.
+        // A parameter for this column would mean the source tried to populate the reserved name.
+        if (columnNameToIndexMap.containsKey(CLOSE_ID_COLUMN) && config.usesPostgresHistoryCloseIds()) {
+            throw new IllegalStateException("Source column " + CLOSE_ID_COLUMN + " conflicts with PostgreSQL history metadata");
+        }
 
         // Spec 12.04 section 3.5: history instants are unix epoch seconds bound as numbers.
         // A DateTime column rejects epoch text, and wall-clock text in a zone loses the
@@ -862,10 +900,10 @@ public class PreparedStatementFieldMapper {
         // deleted_time / deleted_from_time (DateTime): DELETE and UPDATE close at the
         // event time; the open-row sentinel is used otherwise.
         // DateTime (UInt32) has no negative instants; 0 is its floor, as in ReplicationHistoryHandler.
-        // effectiveEventTimestampSeconds() resolves ts_sec -> ts_ms -> debezium_ts_ms: on the Kafka
+        // getSourceTimestampMillis() checks source, envelope and record time. On the Kafka
         // Connect path ts_sec is never populated, and Math.max(0L, -1) turned every validity boundary
         // into epoch 0 (1970-01-01) with no error.
-        long eventEpochSeconds = Math.max(0L, record.effectiveEventTimestampSeconds());
+        long eventEpochSeconds = Math.max(0L, record.getSourceTimestampMillis() / 1000L);
         long sentinelEpochSeconds = DataTypeRange.DATETIME32_MAX_TTL;
 
         // Handle deleted_time column
@@ -986,10 +1024,7 @@ public class PreparedStatementFieldMapper {
                                       ClickHouseSinkConnectorConfig config,
                                       Map<String, String> columnNameToDataTypeMap,
                                       DBMetadata.TABLE_ENGINE engine) throws Exception {
-        if (engine != null &&
-                (engine.getEngine() == DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE.getEngine() ||
-                        engine.getEngine() == DBMetadata.TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE.getEngine())
-                && versionColumn != null) {
+        if (DBMetadata.isReplacingMergeTreeEngine(engine) && versionColumn != null) {
             requireEngineColumnPlaceholder(columnNameToIndexMap, config, columnNameToDataTypeMap,
                     versionColumn, "version", "ReplacingMergeTree",
                     "0, so a redelivered older row wins every merge");
@@ -1039,8 +1074,7 @@ public class PreparedStatementFieldMapper {
                              DBMetadata.TABLE_ENGINE engine,
                              String tableName,
                              String what) {
-        if (engine != DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE
-                && engine != DBMetadata.TABLE_ENGINE.REPLICATED_REPLACING_MERGE_TREE) {
+        if (!DBMetadata.isReplacingMergeTreeEngine(engine)) {
             return;
         }
         if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.IGNORE_DELETE.toString())
@@ -1115,34 +1149,28 @@ public class PreparedStatementFieldMapper {
                         replacingMergeTreeDeleteColumn, "delete", "ReplacingMergeTree",
                         "its default, so a DELETE inserts a LIVE row and the row is resurrected");
             }
-            if (columnNameToIndexMap.containsKey(replacingMergeTreeDeleteColumn) &&
-                    !config.getBoolean(ClickHouseSinkConnectorConfigVariables.IGNORE_DELETE.toString())) {
-                if (record.getCdcOperation().getOperation().equalsIgnoreCase(ClickHouseConverter.CDC_OPERATION.DELETE.getOperation())) {
-                    // if after section and REPLICATION HISTORY ENABLE is set to true in config
-                    if(config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())) {
-                        if(!beforeSection){
-                            if (replacingMergeTreeWithIsDeletedColumn)
-                                ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), 1);
-                            else
-                                ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), -1);
-                        } else {
-                            // before section.
-                            if (replacingMergeTreeWithIsDeletedColumn)
-                                ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), 0);
-                            else
-                                ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), 1);
-                        }
+            if (columnNameToIndexMap.containsKey(replacingMergeTreeDeleteColumn)) {
+                int deleteColumnIndex = columnNameToIndexMap.get(replacingMergeTreeDeleteColumn);
+                int notDeletedValue = replacingMergeTreeWithIsDeletedColumn ? 0 : 1;
+                int deletedValue = replacingMergeTreeWithIsDeletedColumn ? 1 : -1;
+                boolean isDelete = record.getCdcOperation().getOperation()
+                        .equalsIgnoreCase(ClickHouseConverter.CDC_OPERATION.DELETE.getOperation());
+                boolean ignoreDelete = config.getBoolean(ClickHouseSinkConnectorConfigVariables.IGNORE_DELETE.toString());
+
+                if (!isDelete || ignoreDelete) {
+                    ps.setInt(deleteColumnIndex, notDeletedValue);
+                    return;
+                }
+
+                // if after section and REPLICATION HISTORY ENABLE is set to true in config
+                if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())) {
+                    if (!beforeSection) {
+                        ps.setInt(deleteColumnIndex, deletedValue);
                     } else {
-                        if (replacingMergeTreeWithIsDeletedColumn)
-                            ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), 1);
-                        else
-                            ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), -1);
+                        ps.setInt(deleteColumnIndex, notDeletedValue);
                     }
                 } else {
-                    if (replacingMergeTreeWithIsDeletedColumn)
-                        ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), 0);
-                    else
-                        ps.setInt(columnNameToIndexMap.get(replacingMergeTreeDeleteColumn), 1);
+                    ps.setInt(deleteColumnIndex, deletedValue);
                 }
             }
         }
@@ -1275,4 +1303,3 @@ public class PreparedStatementFieldMapper {
         }
     }
 }
-

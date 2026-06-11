@@ -102,6 +102,8 @@ public class QueryFormatterPreAlterRecordTest {
 
         Assert.assertTrue("configured delete column must remain in the INSERT",
                 response.right.containsKey("sign"));
+        Assert.assertFalse("is_deleted is a source field absent from this pre-ALTER record",
+                response.right.containsKey("is_deleted"));
     }
 
     /**

@@ -221,6 +221,10 @@ public class ClickHouseAutoCreateTable
         // with "TABLE METADATA not retrieved" (Spec 08.05 section 3.1.1).
         for (Field f : fields) {
             if (f.name() != null && f.name().equalsIgnoreCase(isDeletedColumn)) {
+                if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())
+                        && config.originals().containsKey(ClickHouseSinkConnectorConfigVariables.REPLACING_MERGE_TREE_DELETE_COLUMN.toString())) {
+                    throw new IllegalArgumentException("Configured delete column conflicts with source column: " + isDeletedColumn);
+                }
                 String renamed = "_" + isDeletedColumn;
                 log.warn("Table {}.{}: the source has a column named `{}`; the ReplacingMergeTree "
                                 + "delete-marker column is declared as `{}` instead",
@@ -230,6 +234,12 @@ public class ClickHouseAutoCreateTable
             }
         }
 
+
+        boolean closeEventKeys = config.usesPostgresHistoryCloseIds();
+        if (closeEventKeys && columnToDataTypesMap.keySet().stream().anyMatch(CLOSE_ID_COLUMN::equalsIgnoreCase)) {
+            throw new IllegalArgumentException("Source column " + CLOSE_ID_COLUMN
+                    + " conflicts with PostgreSQL history metadata on " + databaseName + "." + tableName);
+        }
 
         // If Replication history is enabled, add the temporal columns
         // _valid_from, _valid_to, _operation, and is_deleted
@@ -249,6 +259,10 @@ public class ClickHouseAutoCreateTable
             createTableSyntax.append("`").append(DELETED_TIME_COLUMN)
                     .append("` ").append(historyDateTimeType)
                     .append(",");
+
+            if (closeEventKeys) {
+                createTableSyntax.append("`").append(CLOSE_ID_COLUMN).append("` String,");
+            }
 
             // Add operation column
             createTableSyntax.append("`").append(OPERATION_COLUMN)
@@ -318,6 +332,9 @@ public class ClickHouseAutoCreateTable
 
         // Handle ORDER BY clause (primary key is part of ORDER BY in ClickHouse)
         createTableSyntax.append(" ");
+        String historyKeySuffix = replicationHistoryEnabled
+                ? ",`" + DELETED_TIME_COLUMN + "`" + (closeEventKeys ? ",`" + CLOSE_ID_COLUMN + "`" : "")
+                : "";
 
         // True only when the keyless fallback key (below) names a Nullable
         // column, which ClickHouse rejects (Code 44) unless allow_nullable_key
@@ -335,11 +352,7 @@ public class ClickHouseAutoCreateTable
             createTableSyntax.append(quotedKey);
             createTableSyntax.append(") ");
             createTableSyntax.append(ORDER_BY).append("(");
-            createTableSyntax.append(quotedKey);
-            if(config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())) {
-                createTableSyntax.append(",`").append(DELETED_TIME_COLUMN).append("`");
-            }
-            createTableSyntax.append(")");
+            createTableSyntax.append(quotedKey).append(historyKeySuffix).append(")");
         } else {
             // No usable primary key: the record carries none (a keyless source
             // table) or names columns the table does not have.
@@ -379,10 +392,7 @@ public class ClickHouseAutoCreateTable
             createTableSyntax.append(keyColumns.stream()
                     .map(c -> "`" + c + "`")
                     .collect(Collectors.joining(",")));
-            if(config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())) {
-                createTableSyntax.append(",`").append(DELETED_TIME_COLUMN).append("`");
-            }
-            createTableSyntax.append(")");
+            createTableSyntax.append(historyKeySuffix).append(")");
         }
 
         // History mode: a closed version expires replication.history.ttl days
