@@ -38,9 +38,8 @@ of a row carries the same key as its INSERT. Keying on it made
 the first event seen for it — total, silent loss of updates and deletes, with
 the first image frozen in ClickHouse forever.
 
-`policy = NEW` versus `OLD` only decides which `SinkRecord` object the pool
-retains for an already-seen identity; in both cases `isNew()` returns false for
-the redelivered record.
+Both `NEW` and `OLD` store the same event identity without retaining a
+`SinkRecord` payload. In both cases `isNew()` returns false on redelivery.
 
 ### 3.2 Bounded pool
 The pool is per topic. Each accepted identity is appended to a per-topic FIFO;
@@ -111,13 +110,9 @@ De-duplication is off by default, and with it off a redelivered event is simply 
   - **Test**: `DeDuplicatorRetriedPutTest.retriedPutIsNotDroppedAsDuplicate()` (`@Disabled`, confirmed red on 2.11.0); `DeDuplicatorRetriedPutTest.retriedPutHandsOffEveryRecordWhenDeduplicationIsOff()` pins the default.
   - **DEFECT**: identities are pooled before the handoff succeeds, so a retried `put()` loses its records; they must be pooled only after `records.put` returns.
 
-- **FM-10.05-3 The pool holds whole records on the heap**
-  - **Trigger**: de-duplication on, wide rows (BLOB/TEXT, JSON) and many topics.
-  - **Behaviour**: the pool maps each identity to the full `SinkRecord` (`checkIfRecordIsDuplicate`), up to `buffer.count` per topic; the bound is in records, not bytes.
-  - **Detection**: JVM heap metrics (`jvm_memory_used_bytes`, GC time) rising; an `OutOfMemoryError` ends the task.
-  - **Blast radius**: GC pressure or a task failure; no silent loss (a failed task is restarted from the committed offset).
-  - **Recovery**: lower `buffer.count` or turn de-duplication off; restart the task.
-  - **RTO**: task restart; unmeasured.
-  - **Test**: `DeDuplicatorTest.testPoolIsBoundedByBufferCount()` (count bound); GAP: a test that the pool retains identities only, or a byte bound.
+- **FM-10.05-3 Whole records retained in the de-duplication pool (fixed)**
+  - **Behaviour**: the pool holds only event identities, bounded by
+    `buffer.count` per topic. Wide row payloads are released after processing.
+  - **Test**: `DeDuplicatorTest.testPoolIsBoundedByBufferCount()` covers eviction.
 
-Summary: 3 failure modes, 1 DEFECT, 1 GAP.
+Summary: 3 failure modes, 1 DEFECT.

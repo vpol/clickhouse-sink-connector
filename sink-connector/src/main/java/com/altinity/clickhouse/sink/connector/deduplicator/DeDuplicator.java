@@ -33,11 +33,8 @@ public class DeDuplicator {
     private ClickHouseSinkConnectorConfig config;
 
     /**
-     * Pool of records for de-duplication, per topic. Maps an EVENT identity
-     * ({@code topic/partition/offset}, see {@link #prepareDeDuplicationKey})
-     * to the record accepted under it. When an identity is seen again the
-     * policy decides which record object the pool retains (the old one or the
-     * new one); either way the second arrival is reported as not new.
+     * Pool of event identities for de-duplication, per topic. Stores only a
+     * marker for each accepted topic/partition/offset, without the row payload.
      * <p>
      * TODO: Consider how this works when there are multiple tables assigned to one topic.
      * </p>
@@ -141,7 +138,7 @@ public class DeDuplicator {
      *
      * @param topicName          the topic name
      * @param deDuplicationKey   the event identity to check
-     * @param record             the record to check
+     * @param record             the record being checked, whose payload is not retained
      * @return true if the identity is NEW (now registered), false if it was
      *         already seen (a redelivery)
      */
@@ -153,15 +150,10 @@ public class DeDuplicator {
             log.warn("Duplicate delivery of event {} on topic {}; dropping the redelivered record",
                     deDuplicationKey, topicName);
 
-            // Depending on the policy, replace the retained record or keep the old one
-            if (this.policy == DeDuplicationPolicy.NEW) {
-                matchingRecords.put(deDuplicationKey, record);
-                log.debug("replaced the retained record for identity {}", deDuplicationKey);
-            }
             return false;
         }
 
-        matchingRecords.put(deDuplicationKey, record);
+        matchingRecords.put(deDuplicationKey, Boolean.TRUE);
         return true;
     }
 
