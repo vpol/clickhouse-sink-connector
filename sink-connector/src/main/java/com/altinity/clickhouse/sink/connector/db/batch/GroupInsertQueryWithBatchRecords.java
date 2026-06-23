@@ -374,12 +374,17 @@ public class GroupInsertQueryWithBatchRecords {
                     getCdcSectionBasedOnOperation(record.getCdcOperation())) {
                 if (enableSchemaEvolution) {
                     try {
-                        new ClickHouseAlterTable().alterTable(
-                                record.getAfterStruct().schema().fields(),
-                                tableName, connection, columnNameToDataTypeMap, config);
-                        columnNameToDataTypeMap = new DBMetadata(config)
-                                .getColumnsDataTypesForTable(tableName,
-                                        connection, databaseName);
+                        List<Field> afterFields =
+                                record.getAfterStruct().schema().fields();
+                        if (hasMissingColumns(afterFields,
+                                columnNameToDataTypeMap)) {
+                            new ClickHouseAlterTable().alterTable(
+                                    afterFields, tableName, connection,
+                                    columnNameToDataTypeMap, config);
+                            columnNameToDataTypeMap = new DBMetadata(config)
+                                    .getColumnsDataTypesForTable(tableName,
+                                            connection, databaseName);
+                        }
                     } catch (Exception e) {
                         log.error("**** ERROR ALTER TABLE: " + tableName, e);
                     }
@@ -1087,6 +1092,16 @@ public class GroupInsertQueryWithBatchRecords {
             return record.getBeforeStruct().schema().fields();
         }
         return null;
+    }
+
+    private boolean hasMissingColumns(
+            List<Field> fields, Map<String, String> columnNameToDataTypeMap) {
+        for (Field field : fields) {
+            if (!columnNameToDataTypeMap.containsKey(field.name())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
