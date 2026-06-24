@@ -547,6 +547,25 @@ public class ClickHouseDataTypeMapper {
     }
 
     /**
+     * Decodes PostgreSQL unconstrained NUMERIC for both row writes and key lookups.
+     * Read only the buffer's remaining bytes without changing its position or limit.
+     */
+    public static BigDecimal variableScaleDecimalValue(Struct decimalValue) {
+        Object encoded = decimalValue.get("value");
+        byte[] bytes;
+        if (encoded instanceof ByteBuffer) {
+            ByteBuffer buffer = ((ByteBuffer) encoded).duplicate();
+            bytes = new byte[buffer.remaining()];
+            buffer.get(bytes);
+        } else if (encoded instanceof byte[]) {
+            bytes = (byte[]) encoded;
+        } else {
+            throw new IllegalArgumentException("Unexpected type for variable-scale decimal value");
+        }
+        return new BigDecimal(new BigInteger(bytes), decimalValue.getInt32("scale"));
+    }
+
+    /**
      * Converts a given value into the appropriate ClickHouse type
      * based on the Kafka Connect schema type and logical name.
      *
@@ -1007,31 +1026,8 @@ public class ClickHouseDataTypeMapper {
                 && schemaName.equalsIgnoreCase(
                 VariableScaleDecimal.LOGICAL_NAME)) {
             if (value instanceof Struct) {
-                Struct decimalValue = (Struct) value;
-                Object scale = decimalValue.get("scale");
-                Object unscaledValueObject = decimalValue.get("value");
-                byte[] unscaledValueBytes;
-                if (unscaledValueObject instanceof ByteBuffer) {
-                    ByteBuffer unscaledByteBuffer =
-                            ((ByteBuffer) unscaledValueObject).duplicate();
-                    unscaledValueBytes =
-                            new byte[unscaledByteBuffer.remaining()];
-                    unscaledByteBuffer.get(unscaledValueBytes);
-                } else if (unscaledValueObject instanceof byte[]) {
-                    unscaledValueBytes =
-                            (byte[]) unscaledValueObject;
-                } else {
-                    // Handle unexpected type
-                    throw new IllegalArgumentException(
-                            "Unexpected type for unscaled value");
-                }
-                BigDecimal bigDecimal = new BigDecimal(
-                        new BigInteger(unscaledValueBytes),
-                        (Integer) scale);
-                BigDecimal truncated =
-                        new DebeziumConverter.BigDecimalConverter()
-                                .truncate(bigDecimal, rangePolicy);
-                ps.setBigDecimal(index, truncated);
+                BigDecimal decimal = variableScaleDecimalValue((Struct) value);
+                ps.setBigDecimal(index, new DebeziumConverter.BigDecimalConverter().truncate(decimal, rangePolicy));
             } else {
                 // Previously bound as 0: a fabricated value.
                 throw new IllegalArgumentException(String.format(
@@ -1042,14 +1038,17 @@ public class ClickHouseDataTypeMapper {
         } else if (type == Schema.Type.ARRAY) {
             ClickHouseDataType dt = getClickHouseDataType(
                     Schema.Type.valueOf(schemaName), null);
-            // Kafka Connect delivers an ARRAY field as a java.util.List, and
-            // not necessarily an ArrayList: an empty array arrives as
-            // Collections.emptyList(), and immutable/Arrays.asList forms are
-            // equally legal. Bind through Collection so every implementation
-            // works; toArray() produces the identical Object[] an ArrayList
-            // did. See issue #749.
+            Object[] arrayValue;
+            if (value instanceof Collection<?>) {
+                arrayValue = ((Collection<?>) value).toArray();
+            } else if (value instanceof Object[]) {
+                arrayValue = (Object[]) value;
+            } else {
+                throw new IllegalArgumentException(
+                        "Unexpected type for array value");
+            }
             ps.setArray(index, ps.getConnection().createArrayOf(
-                    dt.name(), ((Collection<?>) value).toArray()));
+                    dt.name(), arrayValue));
         } else {
             result = false;
         }
