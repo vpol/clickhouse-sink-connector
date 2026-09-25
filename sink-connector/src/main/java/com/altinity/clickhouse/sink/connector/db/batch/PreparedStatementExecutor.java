@@ -370,6 +370,13 @@ public class PreparedStatementExecutor {
                         log.error("**** ERROR: updating Prometheus", e);
                     }
 
+                    // Keep ignored deletes in the original batch for ordered offset
+                    // commits, but never bind their potentially key-only before-image.
+                    if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.IGNORE_DELETE.toString())
+                            && record.getCdcOperation() == ClickHouseConverter.CDC_OPERATION.DELETE) {
+                        continue;
+                    }
+
                     if (GroupInsertQueryWithBatchRecords.isTruncate(record)) {
                         // A replicated truncation is applied at its binlog
                         // position by addToPreparedStatementBatch, as a
