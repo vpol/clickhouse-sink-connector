@@ -220,6 +220,10 @@ public class ClickHouseAutoCreateTable
         // with "TABLE METADATA not retrieved" (Spec 08.05 section 3.1.1).
         for (Field f : fields) {
             if (f.name() != null && f.name().equalsIgnoreCase(isDeletedColumn)) {
+                if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())
+                        && config.originals().containsKey(ClickHouseSinkConnectorConfigVariables.REPLACING_MERGE_TREE_DELETE_COLUMN.toString())) {
+                    throw new IllegalArgumentException("Configured delete column conflicts with source column: " + isDeletedColumn);
+                }
                 String renamed = "_" + isDeletedColumn;
                 log.warn("Table {}.{}: the source has a column named `{}`; the ReplacingMergeTree "
                                 + "delete-marker column is declared as `{}` instead",

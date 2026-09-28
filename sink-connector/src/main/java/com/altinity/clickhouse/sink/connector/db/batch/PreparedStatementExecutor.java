@@ -46,6 +46,7 @@ public class PreparedStatementExecutor {
     private PreparedStatementFieldMapper fieldMapper;
 
     private ZoneId serverTimeZone;
+    private final String replacingMergeTreeDeleteColumn;
 
     /**
      * Supplies the target table's sorting-key columns, in key order.
@@ -101,6 +102,7 @@ public class PreparedStatementExecutor {
 
         this.databaseName = databaseName;
         this.serverTimeZone = serverTimeZone;
+        this.replacingMergeTreeDeleteColumn = replacingMergeTreeDeleteColumn;
         this.sortingKeyColumnsSupplier =
                 sortingKeyColumnsSupplier == null ? ArrayList::new : sortingKeyColumnsSupplier;
         // Initialize the field mapper with the same configuration
@@ -193,11 +195,13 @@ public class PreparedStatementExecutor {
                         // its open sorting key, and the closed history survives.
                         // This path only INSERTS: nothing is truncated or destroyed.
                         ReplicationHistoryHandler historyHandler =
-                                new ReplicationHistoryHandler(config, this.serverTimeZone, metadata);
+                                new ReplicationHistoryHandler(config, this.serverTimeZone, metadata,
+                                        replacingMergeTreeDeleteColumn);
                         try {
                             historyHandler.executeHistoryBulkClose(conn, databaseName + "." + tableName,
-                                    columnToDataTypeMap.containsKey(ClickHouseDbConstants.IS_DELETED_COLUMN),
-                                    truncateEvent.getTsSec(), historyHandler.resolveVersion(truncateEvent),
+                                    historyHandler.hasDeleteColumn(columnToDataTypeMap),
+                                    truncateEvent.getSourceTimestampMillis() / 1000,
+                                    historyHandler.resolveVersion(truncateEvent),
                                     ClickHouseConverter.CDC_OPERATION.TRUNCATE);
                         } catch (SQLException e) {
                             // The bulk close was NOT applied; the batch fails here.
@@ -346,7 +350,8 @@ public class PreparedStatementExecutor {
             DBMetadata metadata = new DBMetadata(config);
             ReplicationHistoryHandler replicationHistoryHandler = null;
             if (config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())) {
-                replicationHistoryHandler = new ReplicationHistoryHandler(config, this.serverTimeZone, metadata);
+                replicationHistoryHandler = new ReplicationHistoryHandler(config, this.serverTimeZone,
+                        metadata, replacingMergeTreeDeleteColumn);
             }
             // Records staged on ps (addBatch()) since the last point this
             // chunk is known to be durable in ClickHouse -- the start of the

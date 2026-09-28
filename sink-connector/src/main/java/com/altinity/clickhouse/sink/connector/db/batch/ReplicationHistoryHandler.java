@@ -48,6 +48,7 @@ public class ReplicationHistoryHandler {
     private final DBMetadata dbMetadata;
     private final ZoneId sourceTimeZone;
     private final ZoneId serverTimeZone;
+    private final String deleteColumn;
     /**
      * {@code snowflake.id}: how {@link ClickHouseStruct#calculateVersion(boolean)}
      * derives a version that the standard INSERT path has not derived yet. The
@@ -74,8 +75,19 @@ public class ReplicationHistoryHandler {
      * @param dbMetadata Shared database metadata (e.g. same instance as {@code PreparedStatementExecutor}'s batch metadata)
      */
     public ReplicationHistoryHandler(ClickHouseSinkConnectorConfig config, ZoneId serverTimeZone, DBMetadata dbMetadata) {
+        this(config, serverTimeZone, dbMetadata,
+                config.originals().containsKey(ClickHouseSinkConnectorConfigVariables.REPLACING_MERGE_TREE_DELETE_COLUMN.toString())
+                        ? config.getString(ClickHouseSinkConnectorConfigVariables.REPLACING_MERGE_TREE_DELETE_COLUMN.toString())
+                        : ClickHouseDbConstants.IS_DELETED_COLUMN);
+    }
+
+    /** Uses the table engine's resolved delete column. */
+    public ReplicationHistoryHandler(ClickHouseSinkConnectorConfig config, ZoneId serverTimeZone,
+                                     DBMetadata dbMetadata, String deleteColumn) {
         this.queryFormatter = new QueryFormatter();
         this.dbMetadata = dbMetadata;
+        this.deleteColumn = deleteColumn == null || deleteColumn.isEmpty()
+                ? ClickHouseDbConstants.IS_DELETED_COLUMN : deleteColumn;
 
         String sourceTz = "UTC";
         if (config.getString(ClickHouseSinkConnectorConfigVariables.SOURCE_DATETIME_TIMEZONE.toString()) != null) {
@@ -103,6 +115,7 @@ public class ReplicationHistoryHandler {
         this.sourceTimeZone = ZoneId.of("UTC");
         this.serverTimeZone = ZoneId.of("UTC");
         this.useSnowflakeId = false;
+        this.deleteColumn = ClickHouseDbConstants.IS_DELETED_COLUMN;
     }
 
     /**
@@ -258,7 +271,7 @@ public class ReplicationHistoryHandler {
             }
             tsMs = effectiveTs - 1;
         } else {
-            tsMs = record.getTs_ms();
+            tsMs = record.getTs_ms() > 0 ? record.getTs_ms() : record.getSourceTimestampMillis();
             discriminator = record.getVersion() & SNOWFLAKE_DISCRIMINATOR_MASK;
         }
         if (tsMs <= SnowFlakeId.SNOWFLAKE_EPOCH) {
@@ -295,7 +308,7 @@ public class ReplicationHistoryHandler {
     public UpdateQueryParams buildUpdateQueryParams(ClickHouseStruct record) {
         // Convert epoch seconds to date strings
         String validToMax = openRowSentinel();
-        String binlogRecordTimestamp = serverDateTime(record.getTsSec());
+        String binlogRecordTimestamp = serverDateTime(record.getSourceTimestampMillis() / 1000);
 
         // The record's standard version, shared by every row this event emits.
         long version = resolveVersion(record);
@@ -320,6 +333,9 @@ public class ReplicationHistoryHandler {
         Map<String, Object> primaryKey = new LinkedHashMap<>();
         boolean keyChanged = false;
         for (String column : primaryKeyColumns) {
+            if (closeImage.schema().field(column) == null || closeImage.get(column) == null) {
+                throw new IllegalArgumentException("Missing replication history primary-key value for " + column);
+            }
             Object beforeValue = closeImage.get(column);
             primaryKey.put(column, beforeValue);
             if (!Objects.equals(beforeValue, afterImage.get(column))) {
@@ -361,7 +377,8 @@ public class ReplicationHistoryHandler {
                 params.getVersion(),
                 params.getCdcOperation(),
                 serverTimeZone.getId(),
-                params.isKeyChanged()
+                params.isKeyChanged(),
+                deleteColumn
         );
     }
 
@@ -386,7 +403,8 @@ public class ReplicationHistoryHandler {
                 params.getValidToMax(),
                 params.getBinlogRecordTimestamp(),
                 params.getVersion(),
-                serverTimeZone.getId()
+                serverTimeZone.getId(),
+                deleteColumn
         );
     }
 
@@ -470,6 +488,10 @@ public class ReplicationHistoryHandler {
         }
     }
 
+    boolean hasDeleteColumn(Map<String, String> columns) {
+        return columns.containsKey(deleteColumn);
+    }
+
     /**
      * Applies a replicated truncation to an SCD2 table the history way (Spec 12.03
      * section 3.4, Gap G-12.03-6): ONE statement closes every visible open row at
@@ -494,7 +516,8 @@ public class ReplicationHistoryHandler {
                     "History bulk close of %s refused: version %d is not a derivable event version "
                             + "(Spec 02.05 section 3.2)", qualifiedTable, version));
         }
-        String query = queryFormatter.getInsertQueryForBulkClose(qualifiedTable, hasIsDeletedColumn,
+        String query = queryFormatter.getInsertQueryForBulkClose(qualifiedTable,
+                hasIsDeletedColumn ? deleteColumn : null,
                 openRowSentinel(), serverDateTime(tsSec), version, op.getOperation(), serverTimeZone.getId());
 
         log.debug("Executing replication history bulk close ({}) query: {}", op, query);
