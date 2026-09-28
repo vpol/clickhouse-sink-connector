@@ -4,19 +4,23 @@ import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfigVariables;
 import com.altinity.clickhouse.sink.connector.common.SnowFlakeId;
 import com.altinity.clickhouse.sink.connector.converters.ClickHouseConverter;
+import com.altinity.clickhouse.sink.connector.converters.ClickHouseDataTypeMapper;
 import com.altinity.clickhouse.sink.connector.converters.DebeziumConverter;
+import com.altinity.clickhouse.sink.connector.db.ClickHouseDbConstants;
 import com.altinity.clickhouse.sink.connector.db.DBMetadata;
 import com.altinity.clickhouse.sink.connector.db.QueryFormatter;
 import com.altinity.clickhouse.sink.connector.metadata.DataTypeRange;
 import com.altinity.clickhouse.sink.connector.model.ClickHouseStruct;
 import com.clickhouse.data.ClickHouseDataType;
 import com.google.common.annotations.VisibleForTesting;
+import io.debezium.data.VariableScaleDecimal;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.time.ZoneId;
@@ -49,6 +53,7 @@ public class ReplicationHistoryHandler {
     private final ZoneId sourceTimeZone;
     private final ZoneId serverTimeZone;
     private final String deleteColumn;
+    private final DebeziumConverter.RangePolicy rangePolicy;
     /**
      * {@code snowflake.id}: how {@link ClickHouseStruct#calculateVersion(boolean)}
      * derives a version that the standard INSERT path has not derived yet. The
@@ -98,6 +103,7 @@ public class ReplicationHistoryHandler {
         }
         this.sourceTimeZone = ZoneId.of(sourceTz);
         this.serverTimeZone = serverTimeZone;
+        this.rangePolicy = DebeziumConverter.RangePolicy.of(config, null);
         this.useSnowflakeId = config.getBoolean(ClickHouseSinkConnectorConfigVariables.SNOWFLAKE_ID.toString());
     }
 
@@ -114,6 +120,7 @@ public class ReplicationHistoryHandler {
         this.dbMetadata = dbMetadata;
         this.sourceTimeZone = ZoneId.of("UTC");
         this.serverTimeZone = ZoneId.of("UTC");
+        this.rangePolicy = DebeziumConverter.RangePolicy.CLAMP;
         this.useSnowflakeId = false;
         this.deleteColumn = ClickHouseDbConstants.IS_DELETED_COLUMN;
     }
@@ -333,14 +340,12 @@ public class ReplicationHistoryHandler {
         Map<String, Object> primaryKey = new LinkedHashMap<>();
         boolean keyChanged = false;
         for (String column : primaryKeyColumns) {
-            if (closeImage.schema().field(column) == null || closeImage.get(column) == null) {
-                throw new IllegalArgumentException("Missing replication history primary-key value for " + column);
-            }
-            Object beforeValue = closeImage.get(column);
+            Object beforeValue = historyKeyValue(closeImage, column);
+            Object afterValue = historyKeyValue(afterImage, column);
             primaryKey.put(column, beforeValue);
-            if (!Objects.equals(beforeValue, afterImage.get(column))) {
-                keyChanged = true;
-            }
+            boolean sameValue = beforeValue instanceof BigDecimal before && afterValue instanceof BigDecimal after
+                    ? before.compareTo(after) == 0 : Objects.deepEquals(beforeValue, afterValue);
+            keyChanged |= !sameValue;
         }
 
         return new UpdateQueryParams(
@@ -351,6 +356,19 @@ public class ReplicationHistoryHandler {
                 keyChanged,
                 record.getCdcOperation()
         );
+    }
+
+    private Object historyKeyValue(Struct image, String column) {
+        Field field = image.schema().field(column);
+        if (field == null || image.getWithoutDefault(column) == null) {
+            throw new IllegalArgumentException("Missing replication history primary-key value for " + column);
+        }
+        Object value = image.getWithoutDefault(column);
+        if (VariableScaleDecimal.LOGICAL_NAME.equals(field.schema().name())) {
+            BigDecimal decimal = ClickHouseDataTypeMapper.variableScaleDecimalValue((Struct) value);
+            return new DebeziumConverter.BigDecimalConverter().truncate(decimal, rangePolicy);
+        }
+        return value;
     }
 
     /**
@@ -476,7 +494,8 @@ public class ReplicationHistoryHandler {
                         config,
                         columnToDataTypeMap,
                         engine,
-                        tableName
+                        tableName,
+                        true
                 );
             }
 

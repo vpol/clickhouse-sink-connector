@@ -261,7 +261,7 @@ public class QueryFormatter {
             return "toDate32(?)";
         } else if (upperDataType.contains("DATE")) {
             return "toDate(?)";
-        } else if (upperDataType.contains("DECIMAL")) {
+        } else if (upperDataType.contains("DECIMAL") || upperDataType.contains("UUID")) {
             return "CAST(?, '" + dataType + "')";
         }
         return "?";
@@ -327,6 +327,10 @@ public class QueryFormatter {
         // Check if the data type is a string type
         // Nullable(...) and LowCardinality(...) wrap the type the value is compared as.
         String upperDataType = unwrapTypeModifiers(dataType).toUpperCase();
+        if (upperDataType.startsWith("DECIMAL")) {
+            // Bare fractional literals are parsed as Float64 and can match the wrong key.
+            return formatLiteralForSql(value, dataType);
+        }
         if (upperDataType.startsWith("STRING") || 
             upperDataType.startsWith("FIXEDSTRING") ||
             upperDataType.startsWith("ENUM") ||
