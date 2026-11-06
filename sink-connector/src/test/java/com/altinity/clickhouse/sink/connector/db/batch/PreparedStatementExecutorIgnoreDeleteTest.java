@@ -132,7 +132,7 @@ class PreparedStatementExecutorIgnoreDeleteTest {
                 "buffer.max.records", "2"));
         return new PreparedStatementExecutor("is_deleted", true, null, "_version",
                 "sink", ZoneId.of("UTC"), () -> List.of("id"))
-                .addToPreparedStatementBatch(TOPIC, queries, metadata, config, jdbc.connection(),
+                .addToPreparedStatementBatch(TOPIC, List.of(queries), metadata, config, jdbc.connection(),
                         "rows", TYPES, DBMetadata.TABLE_ENGINE.SHARED_REPLACING_MERGE_TREE);
     }
 
@@ -162,6 +162,8 @@ class PreparedStatementExecutorIgnoreDeleteTest {
                                 throw new SQLException("NULL payload for non-nullable UUID");
                             }
                             bound.put((Integer) args[0], "setNull".equals(name) ? null : args[1]);
+                        } else if ("clearParameters".equals(name)) {
+                            bound.clear();
                         } else if ("addBatch".equals(name)) {
                             rows.add(new HashMap<>(bound));
                         } else if ("executeBatch".equals(name)) {

@@ -123,9 +123,9 @@ class ReplicationHistoryIT {
 
     private static void execute(Connection connection, ClickHouseSinkConnectorConfig config, Map<String, String> columns,
                                 String deleteColumn, ClickHouseStruct record) throws Exception {
-        Map<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>> queries = new LinkedHashMap<>();
-        assertTrue(new GroupInsertQueryWithBatchRecords().groupQueryWithRecords(List.of(record), queries,
-                new LinkedHashMap<>(), config, "accounts", "default", connection, columns));
+        List<Map<MutablePair<String, Map<String, Integer>>, List<ClickHouseStruct>>> queries = new ArrayList<>();
+        new GroupInsertQueryWithBatchRecords("_version", null, deleteColumn).groupQueryWithRecords(
+                List.of(record), queries, new LinkedHashMap<>(), config, "accounts", "default", connection, columns);
         var executor = new PreparedStatementExecutor(deleteColumn, true, null, "_version", "default", ZoneId.of("UTC"));
         assertTrue(executor.addToPreparedStatementBatch("test.accounts", queries, new BlockMetaData(), config,
                 connection, "accounts", columns, DBMetadata.TABLE_ENGINE.REPLACING_MERGE_TREE));

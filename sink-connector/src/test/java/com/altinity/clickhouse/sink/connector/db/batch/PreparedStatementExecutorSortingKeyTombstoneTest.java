@@ -98,7 +98,7 @@ public class PreparedStatementExecutorSortingKeyTombstoneTest {
             queries.put(MutablePair.of("INSERT INTO testdb.rows VALUES (?, ?, ?, ?)", indexes), List.of(record));
 
             Assert.assertTrue(executorWithSortingKey(List.of("id")).addToPreparedStatementBatch(
-                    "testdb.rows", queries, new BlockMetaData(),
+                    "testdb.rows", List.of(queries), new BlockMetaData(),
                     new ClickHouseSinkConnectorConfig(Map.of(
                             "connector.class", "io.debezium.connector.postgresql.PostgresConnector")),
                     connection, "rows",
