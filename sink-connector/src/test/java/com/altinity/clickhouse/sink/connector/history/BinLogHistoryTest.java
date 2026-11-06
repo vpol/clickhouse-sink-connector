@@ -90,6 +90,7 @@ public class BinLogHistoryTest {
                 new com.altinity.clickhouse.sink.connector.model.ClickHouseStruct();
         kafkaRow.setTs_ms(1709290200000L);
         kafkaRow.setRow(3);                                    // third row of the event, no sequence number
+        kafkaRow.setServerId(4294967295L);
         com.altinity.clickhouse.sink.connector.model.ClickHouseStruct lightweightRow =
                 new com.altinity.clickhouse.sink.connector.model.ClickHouseStruct();
         lightweightRow.setTs_ms(1709290200000L);
@@ -101,10 +102,16 @@ public class BinLogHistoryTest {
 
         int sequenceIndex = new java.util.ArrayList<>(BinLogHistory.HISTORY_COLUMNS.keySet())
                 .indexOf(BinLogHistory.SEQUENCE_COLUMN) + 1;
+        int serverIdIndex = new java.util.ArrayList<>(BinLogHistory.HISTORY_COLUMNS.keySet())
+                .indexOf(BinLogHistory.SERVER_ID_COLUMN) + 1;
         assertEquals(2, batches.size());
         assertEquals("a Kafka Connect row binds its row index as the sequence, never the -1 sentinel",
                 3L, batches.get(0).get(sequenceIndex));
         assertEquals("a row with a sequence number binds it unchanged",
                 777L, batches.get(1).get(sequenceIndex));
+        assertEquals("preserve a source-provided unsigned server ID",
+                4294967295L, batches.get(0).get(serverIdIndex));
+        assertEquals("a PostgreSQL row with no server ID binds zero into UInt32",
+                0L, batches.get(1).get(serverIdIndex));
     }
 }
