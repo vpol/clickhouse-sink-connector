@@ -14,6 +14,7 @@ import org.apache.maven.artifact.versioning.DefaultArtifactVersion;
 import java.sql.*;
 import java.time.ZoneId;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * This class handles metadata-related operations for interacting with ClickHouse databases,
@@ -26,6 +27,13 @@ public class DBMetadata {
      * Logger instance for logging messages related to DBMetadata operations.
      */
     private static final Logger log = LogManager.getLogger(DBMetadata.class);
+
+    private static final Map<String, Object> COLUMN_ENFORCEMENT_LOCKS = new ConcurrentHashMap<>();
+
+    /** Serializes writable-column enforcement across workers of the same table. */
+    public static Object columnEnforcementLock(String qualifiedTableName) {
+        return COLUMN_ENFORCEMENT_LOCKS.computeIfAbsent(qualifiedTableName, name -> new Object());
+    }
 
     /**
      * The maximum number of retry attempts for database operations.

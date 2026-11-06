@@ -794,12 +794,14 @@ public class QueryFormatter {
                 primaryKeyPredicate, validToMax, serverTimeZone, isDeletedCondition);
 
         String query = String.format(
-            "INSERT INTO %s(%s) SELECT %s FROM %s FINAL %s UNION ALL SELECT %s FROM %s FINAL %s",
+            "INSERT INTO %s(%s) SELECT %s FROM %s FINAL %s%s UNION ALL SELECT %s FROM %s FINAL %s",
             tableWithBackTicks,
             colNamesDelimited,
             colNamesDelimitedForFirstSelect,
             tableWithBackTicks,
             whereClause,
+            missingHistoryClose(tableWithBackTicks, primaryKeyPredicate, binlogRecordTimestamp,
+                    serverTimeZone, isDeletedCondition),
             colNamesDelimitedForSecondSelect,
             tableWithBackTicks,
             whereClause
@@ -1032,7 +1034,9 @@ public class QueryFormatter {
         // 3. Key change only: delete marker at the old key (FROM table, same WHERE)
         StringBuilder query = new StringBuilder();
         query.append(String.format("INSERT INTO %s(%s) ", tableWithBackTicks, colNamesDelimited));
-        query.append(String.format("SELECT %s %s ", colNamesDelimitedForCloseSelect, openRowClause));
+        query.append(String.format("SELECT %s %s%s ", colNamesDelimitedForCloseSelect, openRowClause,
+                missingHistoryClose(tableWithBackTicks, primaryKeyPredicate, binlogRecordTimestamp,
+                        serverTimeZone, isDeletedCondition)));
         query.append("UNION ALL ");
         query.append(String.format("SELECT %s", colNamesDelimitedForAfterSelect));  // NO FROM clause - uses parameters
         if (keyChanged) {
@@ -1044,6 +1048,14 @@ public class QueryFormatter {
         response.left = query.toString();
         response.right = colNameToIndexMap;
         return response;
+    }
+
+    /** A replay can see a newer open row; keep the original live close at the destination key. */
+    private static String missingHistoryClose(String table, String primaryKeyPredicate,
+                                              String timestamp, String timeZone, String liveCondition) {
+        return String.format(" AND NOT EXISTS (SELECT 1 FROM %s FINAL WHERE %s "
+                        + "AND `_valid_to` = toDateTime('%s', '%s')%s)",
+                table, primaryKeyPredicate, timestamp, timeZone, liveCondition);
     }
 
     /**
@@ -1063,9 +1075,9 @@ public class QueryFormatter {
      *   FROM t FINAL WHERE &lt;same predicate&gt;
      * </pre>
      *
-     * <p>Column-list agnostic on purpose: {@code SELECT * REPLACE} keeps the table's
-     * column order, so the positional INSERT is safe and the caller needs no column
-     * map. There is no primary-key predicate: every open row is closed. When the
+     * <p>{@code SELECT * REPLACE} keeps the table's column order. The source key
+     * columns are needed only to avoid replacing a close that already exists.
+     * The marker SELECT still covers every open row. When the
      * table has no {@code is_deleted} column the {@code 1 AS is_deleted} replacement
      * and the predicate conjunct are omitted. The statement only INSERTS: nothing is
      * destroyed. Every row carries the ONE version {@code version} of the event
@@ -1073,7 +1085,8 @@ public class QueryFormatter {
      * {@code (pk, sentinel)} where they beat the earlier-event open rows (I2).</p>
      *
      * @param qualifiedTable       {@code database.table}
-     * @param hasIsDeletedColumn   whether the table carries {@code is_deleted}
+     * @param sourceKeyColumns     sorting-key columns other than {@code _valid_to}
+     * @param deleteColumn         the resolved delete column, or null
      * @param validToMax           the open-row sentinel, rendered for the server timezone
      * @param binlogRecordTimestamp the event time, rendered for the server timezone
      * @param version              the event's version, shared by every emitted row
@@ -1081,21 +1094,19 @@ public class QueryFormatter {
      * @param serverTimeZone       the resolved server timezone id
      * @return the statement; it binds no parameters
      */
-    public String getInsertQueryForBulkClose(String qualifiedTable, boolean hasIsDeletedColumn,
-                                             String validToMax, String binlogRecordTimestamp,
-                                             long version, String operationCode, String serverTimeZone) {
-        return getInsertQueryForBulkClose(qualifiedTable,
-                hasIsDeletedColumn ? ClickHouseDbConstants.IS_DELETED_COLUMN : null,
-                validToMax, binlogRecordTimestamp, version, operationCode, serverTimeZone);
-    }
-
-    public String getInsertQueryForBulkClose(String qualifiedTable, String deleteColumn,
+    public String getInsertQueryForBulkClose(String qualifiedTable, List<String> sourceKeyColumns, String deleteColumn,
                                              String validToMax, String binlogRecordTimestamp,
                                              long version, String operationCode, String serverTimeZone) {
         String table = quoteQualifiedTable(qualifiedTable);
         String eventTime = String.format("toDateTime('%s', '%s')", binlogRecordTimestamp, serverTimeZone);
-        String openRowPredicate = String.format("WHERE `_valid_to` = toDateTime('%s', '%s')%s",
-                validToMax, serverTimeZone, deleteColumn != null ? " AND " + quoteIdentifier(deleteColumn) + " = 0" : "");
+        String liveCondition = deleteColumn == null ? "" : " AND " + quoteIdentifier(deleteColumn) + " = 0";
+        // Qualify the input columns so WHERE reads the stored values, not the REPLACE aliases.
+        String openLiveCondition = deleteColumn == null ? "" : " AND open_row." + quoteIdentifier(deleteColumn) + " = 0";
+        String openRowPredicate = String.format("WHERE open_row.`_valid_to` = toDateTime('%s', '%s')%s",
+                validToMax, serverTimeZone, openLiveCondition);
+        String key = "tuple(" + String.join(", ", sourceKeyColumns.stream().map(QueryFormatter::quoteIdentifier).toList()) + ")";
+        String missingClose = String.format(" AND %s NOT IN (SELECT %s FROM %s FINAL WHERE `_valid_to` = %s%s)",
+                key, key, table, eventTime, liveCondition);
 
         // Close row: the open version, ended at the event time
         String closeReplace = String.format("%s AS `%s`, %d AS `%s`",
@@ -1108,8 +1119,9 @@ public class QueryFormatter {
                 version, ClickHouseDbConstants.VERSION_COLUMN);
 
         return String.format(
-                "INSERT INTO %s SELECT * REPLACE (%s) FROM %s FINAL %s UNION ALL SELECT * REPLACE (%s) FROM %s FINAL %s",
-                table, closeReplace, table, openRowPredicate, markerReplace, table, openRowPredicate);
+                "INSERT INTO %s SELECT * REPLACE (%s) FROM %s AS open_row FINAL %s%s "
+                        + "UNION ALL SELECT * REPLACE (%s) FROM %s AS open_row FINAL %s",
+                table, closeReplace, table, openRowPredicate, missingClose, markerReplace, table, openRowPredicate);
     }
 
     /** {@code database.table} as {@code `database`.`table`}; a bare name as {@code `table`}. */

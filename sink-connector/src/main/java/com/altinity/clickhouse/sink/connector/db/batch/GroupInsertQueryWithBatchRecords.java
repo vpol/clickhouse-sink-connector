@@ -20,7 +20,6 @@ import org.apache.logging.log4j.Logger;
 
 import java.sql.Connection;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 
 import static com.altinity.clickhouse.sink.connector.db.batch.CdcOperation
         .getCdcSectionBasedOnOperation;
@@ -38,9 +37,6 @@ public class GroupInsertQueryWithBatchRecords {
     private static final Logger log =
             LogManager.getLogger(GroupInsertQueryWithBatchRecords.class);
 
-    /** See {@link #enforcementLock(String)}. */
-    private static final ConcurrentHashMap<String, Object> ENFORCEMENT_LOCKS =
-            new ConcurrentHashMap<>();
 
     /**
      * The target table's resolved ReplacingMergeTree version column
@@ -768,7 +764,7 @@ public class GroupInsertQueryWithBatchRecords {
                     // ALTER and the rest find the column already writable
                     // (Spec 08.04 section 3.4).
                     boolean writable;
-                    synchronized (enforcementLock(fullyQualifiedTableName)) {
+                    synchronized (DBMetadata.columnEnforcementLock(fullyQualifiedTableName)) {
                         writable = enforceSourceColumnIsWritable(unknown, tableName,
                                 databaseName, fullyQualifiedTableName, connection,
                                 config);
@@ -960,7 +956,7 @@ public class GroupInsertQueryWithBatchRecords {
      * <p>A kind that is already writable ({@code DEFAULT} or an ordinary
      * column) means another worker converted the column after the caller read
      * MATERIALIZED; no ALTER is issued and true is returned so the caller
-     * re-reads the map. The caller holds {@link #enforcementLock} for the
+     * re-reads the map. The caller holds {@link DBMetadata#columnEnforcementLock} for the
      * table around this call.</p>
      *
      * @return true when the column is now writable and the caller should
@@ -1045,17 +1041,6 @@ public class GroupInsertQueryWithBatchRecords {
      */
     private static boolean isWritableKind(String kind) {
         return kind != null && (kind.isEmpty() || "DEFAULT".equalsIgnoreCase(kind));
-    }
-
-    /**
-     * Per-table lock serialising the MATERIALIZED to DEFAULT conversion
-     * (Spec 08.04 section 3.4), so N workers that see the same column at once
-     * issue one ALTER instead of N. One lock object per fully qualified table
-     * name, never shared between tables; the map is bounded by the number of
-     * replicated tables, like the writer cache.
-     */
-    private static Object enforcementLock(String fullyQualifiedTableName) {
-        return ENFORCEMENT_LOCKS.computeIfAbsent(fullyQualifiedTableName, k -> new Object());
     }
 
     /**

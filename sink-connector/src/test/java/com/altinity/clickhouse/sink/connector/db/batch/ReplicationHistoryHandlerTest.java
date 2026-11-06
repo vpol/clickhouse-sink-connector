@@ -17,6 +17,7 @@ import org.junit.Assert;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.sql.Connection;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -404,14 +405,14 @@ public class ReplicationHistoryHandlerTest {
 
         String update = handler.generateUpdateQuery("order_lines_history", fields, columns, params).left;
         String fullPredicate = "WHERE `order_id`=42 AND `line_no`=7 AND `_valid_to`";
-        Assert.assertEquals("the close row of a same-key UPDATE selects exactly the composite key: "
-                + update, 1, occurrences(update, fullPredicate));
+        Assert.assertEquals("the close row and destination check use the full key: "
+                + update, 2, occurrences(update, fullPredicate));
         Assert.assertFalse("the first-column-only predicate would close every line of order 42: " + update,
                 update.contains("WHERE `order_id`=42 AND `_valid_to`"));
 
         String delete = handler.generateDeleteQuery("order_lines_history", columns, params).left;
-        Assert.assertEquals("both SELECTs of the DELETE query close exactly the composite key: " + delete,
-                2, occurrences(delete, fullPredicate));
+        Assert.assertEquals("the close, destination check and marker use the full key: " + delete,
+                3, occurrences(delete, fullPredicate));
     }
 
     // ---- Spec 12.03 sections 3.2-3.5: before-image key, one version, bulk close ----
@@ -592,8 +593,14 @@ public class ReplicationHistoryHandlerTest {
         Map<String, String> props = new HashMap<>();
         props.put(ClickHouseSinkConnectorConfigVariables.CONNECTION_POOL_DISABLE.toString(), "true");
         ClickHouseSinkConnectorConfig config = new ClickHouseSinkConnectorConfig(props);
-        ReplicationHistoryHandler handler = new ReplicationHistoryHandler(queryFormatter, new DBMetadata(config));
         RecordingJdbc jdbc = new RecordingJdbc();
+        DBMetadata metadata = new DBMetadata(config) {
+            @Override
+            public List<String> getSortingKeyColumns(Connection conn, String database, String table) {
+                return List.of("employeeNumber", "_valid_to");
+            }
+        };
+        ReplicationHistoryHandler handler = new ReplicationHistoryHandler(queryFormatter, metadata);
 
         handler.executeHistoryBulkClose(jdbc.connection(), "test_history.employees", true,
                 1709290200L, 4242L, ClickHouseConverter.CDC_OPERATION.TRUNCATE);
@@ -606,7 +613,8 @@ public class ReplicationHistoryHandlerTest {
         Assert.assertTrue("markers start at the event time: " + sql,
                 sql.contains("toDateTime('2024-03-01 10:50:00', 'UTC') AS `_valid_from`"));
         Assert.assertTrue("open rows are selected by the sentinel: " + sql,
-                sql.contains("WHERE `_valid_to` = toDateTime('2100-01-01 00:00:00', 'UTC') AND `is_deleted` = 0"));
+                sql.contains("WHERE open_row.`_valid_to` = toDateTime('2100-01-01 00:00:00', 'UTC') "
+                        + "AND open_row.`is_deleted` = 0"));
         Assert.assertEquals("every row carries the event's version: " + sql, 2, occurrences(sql, "4242 AS `_version`"));
         Assert.assertTrue("markers record the TRUNCATE: " + sql, sql.contains("'T' AS `_operation`"));
         Assert.assertTrue("targets the qualified table: " + sql, sql.startsWith("INSERT INTO `test_history`.`employees` "));

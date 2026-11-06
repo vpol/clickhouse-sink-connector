@@ -173,8 +173,10 @@ public class QueryFormatterTest {
 
         Assert.assertTrue("Query should contain WHERE clause with primary key",
                 query.contains("WHERE `employeeNumber`=1001"));
-        Assert.assertEquals("the before key is selected once: by the close row only", 1,
+        Assert.assertEquals("the close reads the open row and checks the destination key", 2,
                 occurrences(query, "WHERE `employeeNumber`=1001 AND `_valid_to`"));
+        Assert.assertTrue(query.contains("AND NOT EXISTS (SELECT 1 FROM `test_history.employees` FINAL "
+                + "WHERE `employeeNumber`=1001 AND `_valid_to` = toDateTime('2025-03-01 10:30:00', 'UTC')"));
         Assert.assertTrue("Query should contain valid_to condition with toDateTime", 
                 query.contains("`_valid_to` = toDateTime('2100-01-01 00:00:00', 'UTC')"));
         Assert.assertTrue("Query should contain is_deleted condition", 
@@ -255,7 +257,7 @@ public class QueryFormatterTest {
         // A same-key UPDATE has ONE UNION ALL (close row + after row)
         int unionAllCount = query.split("UNION ALL").length - 1;
         Assert.assertEquals("Query should have one UNION ALL clause for two SELECTs", 1, unionAllCount);
-        Assert.assertEquals("the before key is selected once: by the close row only", 1,
+        Assert.assertEquals("the close reads the open row and checks the destination key", 2,
                 occurrences(query, "WHERE `officeCode`='NYC01' AND `_valid_to`"));
 
         // Verify basic query structure
@@ -415,10 +417,9 @@ public class QueryFormatterTest {
                 "2025-03-01 10:30:00", 5L, "UTC").left;
 
         String predicate = "WHERE `tenant`='acme' AND `item_id`=99 AND `_valid_to`";
-        // Same-key UPDATE: only the close row reads the table (Spec 12.03 section 3.2);
-        // DELETE: close row and marker both do (section 3.3).
-        Assert.assertEquals(1, occurrences(update, predicate));
-        Assert.assertEquals(2, occurrences(delete, predicate));
+        // Both close SELECTs check the destination key. DELETE also reads the marker.
+        Assert.assertEquals(2, occurrences(update, predicate));
+        Assert.assertEquals(3, occurrences(delete, predicate));
         Assert.assertEquals("the single-column form is the one-entry case of the same predicate",
                 qf.getInsertQueryForDelete("h.items", columns, "item_id", 99, "2100-01-01 00:00:00",
                         "2025-03-01 10:30:00", 5L, "UTC").left,
@@ -521,7 +522,7 @@ public class QueryFormatterTest {
 
         Assert.assertEquals("close row + after row: one UNION ALL: " + update, 1, occurrences(update, "UNION ALL"));
         Assert.assertFalse("no deleted copy of the before image: " + update, update.contains("1 as `is_deleted`"));
-        Assert.assertEquals("only the close row reads the table: " + update, 1,
+        Assert.assertEquals("the close reads the open row and checks the destination key: " + update, 2,
                 occurrences(update, "FROM `h.employees` FINAL"));
         Assert.assertTrue("the close row ends at the event time",
                 update.contains("toDateTime('2025-03-01 10:30:00', 'UTC')"));
@@ -589,16 +590,19 @@ public class QueryFormatterTest {
     @Test
     public void truncateClosesEveryOpenRowAndMarksIt() {
         QueryFormatter qf = new QueryFormatter();
-        String bulk = qf.getInsertQueryForBulkClose("h.employees", true, SENTINEL, EVENT_TIME, 4242L, "T", "UTC");
+        String bulk = qf.getInsertQueryForBulkClose("h.employees", List.of("employeeNumber"), "is_deleted",
+                SENTINEL, EVENT_TIME, 4242L, "T", "UTC");
 
         Assert.assertTrue("positional INSERT of a SELECT * REPLACE: " + bulk,
                 bulk.startsWith("INSERT INTO `h`.`employees` SELECT * REPLACE ("));
         Assert.assertEquals("close rows + markers: one UNION ALL: " + bulk, 1, occurrences(bulk, "UNION ALL"));
         Assert.assertEquals("both SELECTs are column-list agnostic: " + bulk, 2, occurrences(bulk, "SELECT * REPLACE"));
         Assert.assertEquals("both SELECTs read every open row under FINAL: " + bulk, 2, occurrences(bulk,
-                "FROM `h`.`employees` FINAL WHERE `_valid_to` = toDateTime('2100-01-01 00:00:00', 'UTC') AND `is_deleted` = 0"));
-        Assert.assertFalse("no primary-key predicate: every open row is closed: " + bulk,
-                bulk.contains("`employeeNumber`"));
+                "FROM `h`.`employees` AS open_row FINAL WHERE open_row.`_valid_to` = "
+                        + "toDateTime('2100-01-01 00:00:00', 'UTC') AND open_row.`is_deleted` = 0"));
+        Assert.assertTrue("close rows skip already recorded keys: " + bulk,
+                bulk.contains("tuple(`employeeNumber`) NOT IN (SELECT tuple(`employeeNumber`) "
+                        + "FROM `h`.`employees` FINAL WHERE `_valid_to` = toDateTime('2025-03-01 10:30:00', 'UTC')"));
         Assert.assertTrue("close rows end at the event time: " + bulk,
                 bulk.contains("toDateTime('2025-03-01 10:30:00', 'UTC') AS `_valid_to`"));
         Assert.assertTrue("markers start at the event time: " + bulk,
@@ -608,7 +612,8 @@ public class QueryFormatterTest {
         Assert.assertEquals("every row carries the event's version: " + bulk, 2, occurrences(bulk, "4242 AS `_version`"));
         Assert.assertFalse("nothing destructive: " + bulk, bulk.toUpperCase().contains("TRUNCATE"));
 
-        String withoutIsDeleted = qf.getInsertQueryForBulkClose("h.employees", false, SENTINEL, EVENT_TIME, 4242L, "T", "UTC");
+        String withoutIsDeleted = qf.getInsertQueryForBulkClose("h.employees", List.of("employeeNumber"), null,
+                SENTINEL, EVENT_TIME, 4242L, "T", "UTC");
         Assert.assertFalse("a table without is_deleted gets neither the replacement nor the conjunct: " + withoutIsDeleted,
                 withoutIsDeleted.contains("is_deleted"));
         Assert.assertEquals(1, occurrences(withoutIsDeleted, "UNION ALL"));

@@ -439,7 +439,8 @@ public class DbWriter extends BaseDbWriter {
                 ClickHouseSinkConnectorConfigVariables.REPLACING_MERGE_TREE_DELETE_COLUMN.toString());
 
         this.replacingMergeTreeWithIsDeletedColumn = false;
-        if (rmtColumns != null && rmtColumns.contains(",")) {
+        boolean engineDeclaresDeleteColumn = rmtColumns != null && rmtColumns.contains(",");
+        if (engineDeclaresDeleteColumn) {
             // The table uses the new RMT with version and deleted column
             String[] parts = rmtColumns.split(",");
             this.versionColumn = parts[0].trim();
@@ -450,15 +451,44 @@ public class DbWriter extends BaseDbWriter {
             this.replacingMergeTreeDeleteColumn = configuredDeleteColumn;
         }
 
-        if ((this.replacingMergeTreeDeleteColumn == null
-                || !this.columnNameToDataTypeMap.containsKey(this.replacingMergeTreeDeleteColumn))
-                && this.columnNameToDataTypeMap.containsKey(IS_DELETED_COLUMN)) {
+        makeEngineColumnWritable(this.versionColumn);
+        makeEngineColumnWritable(this.replacingMergeTreeDeleteColumn);
+        if (!engineDeclaresDeleteColumn
+                && !hasColumn(this.columnNameToDataTypeMap, this.replacingMergeTreeDeleteColumn)
+                && !IS_DELETED_COLUMN.equalsIgnoreCase(this.replacingMergeTreeDeleteColumn)) {
+            makeEngineColumnWritable(IS_DELETED_COLUMN);
+        }
+        if (!engineDeclaresDeleteColumn
+                && !hasColumn(this.columnNameToDataTypeMap, this.replacingMergeTreeDeleteColumn)
+                && hasColumn(this.columnNameToDataTypeMap, IS_DELETED_COLUMN)) {
             this.replacingMergeTreeDeleteColumn = IS_DELETED_COLUMN;
         }
 
         if (this.replacingMergeTreeDeleteColumn != null
                 && this.columnNameToDataTypeMap.containsKey(this.replacingMergeTreeDeleteColumn)) {
             this.replacingMergeTreeWithIsDeletedColumn = true;
+        }
+    }
+
+    /** Applies Spec 08.01 §3.2.1 to metadata the connector, rather than the source, binds. */
+    private void makeEngineColumnWritable(String column) {
+        if (column == null || column.isEmpty() || hasColumn(this.columnNameToDataTypeMap, column)) {
+            return;
+        }
+        synchronized (DBMetadata.columnEnforcementLock(database + "." + tableName)) {
+            String kind = dbMetadata.getColumnDefaultKind(tableName, database, column, conn);
+            if ("MATERIALIZED".equalsIgnoreCase(kind)) {
+                String type = dbMetadata.getColumnType(tableName, database, column, conn);
+                if (!dbMetadata.makeColumnWritable(tableName, database, column, type, conn)) {
+                    return;
+                }
+                log.warn("Converted engine column {}.{}.{} from MATERIALIZED to DEFAULT. Stored versions "
+                                + "and previously missed DELETEs require separate reconciliation.",
+                        database, tableName, column);
+            } else if (kind == null || !(kind.isEmpty() || "DEFAULT".equalsIgnoreCase(kind))) {
+                return;
+            }
+            this.columnNameToDataTypeMap = dbMetadata.getColumnsDataTypesForTable(tableName, conn, database);
         }
     }
 

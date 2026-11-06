@@ -535,7 +535,15 @@ public class ReplicationHistoryHandler {
                     "History bulk close of %s refused: version %d is not a derivable event version "
                             + "(Spec 02.05 section 3.2)", qualifiedTable, version));
         }
-        String query = queryFormatter.getInsertQueryForBulkClose(qualifiedTable,
+        String[] target = qualifiedTable.split("\\.", 2);
+        List<String> sortingKey = dbMetadata.getSortingKeyColumns(conn, target[0], target[1]);
+        List<String> sourceKey = sortingKey.stream()
+                .filter(column -> !ClickHouseDbConstants.DELETED_TIME_COLUMN.equals(column)).toList();
+        if (sourceKey.isEmpty() || sourceKey.size() == sortingKey.size()) {
+            throw new IllegalStateException("Cannot identify the closed history keys of " + qualifiedTable
+                    + ": expected a source key and _valid_to in the sorting key");
+        }
+        String query = queryFormatter.getInsertQueryForBulkClose(qualifiedTable, sourceKey,
                 hasIsDeletedColumn ? deleteColumn : null,
                 openRowSentinel(), serverDateTime(tsSec), version, op.getOperation(), serverTimeZone.getId());
 

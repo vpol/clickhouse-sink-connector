@@ -341,6 +341,43 @@ theorem filterSortKey_nil_of_fresh (t : HTable) (k : Key) (ts : Nat)
       · rw [filterSortKey_cons_of_validTo_ne r rest k ts (hfresh r (List.mem_cons_self _ _) hk), ih']
       · rw [filterSortKey_cons_of_key_ne r rest k ts hk, ih']
 
+/-- The close SELECT admits a row only when the destination has no live
+    closed row. Open after-images and markers retain the usual version rule. -/
+def admittedHistoryRows (visible rows : HTable) : HTable :=
+  rows.filter (fun r => r.validTo == openEnd || (liveAt visible r.key r.validTo).isNone)
+
+/-- An existing live closed row keeps its FINAL winner even when a replay
+    proposes a higher-version close at the same key (Spec 12.03 §7.1). -/
+theorem retained_close_survives_replay (t rows : HTable) (k : Key) (ts : Nat) (r : HRow)
+    (hclosed : ts ≠ openEnd) (hlive : liveAt t k ts = some r) :
+    finalAt (t ++ admittedHistoryRows t rows) k ts = finalAt t k ts := by
+  have hnone : filterSortKey (admittedHistoryRows t rows) k ts = [] := by
+    apply filterSortKey_nil_of_fresh
+    intro candidate hmem hkey htime
+    unfold admittedHistoryRows at hmem
+    rw [List.mem_filter] at hmem
+    have hguard := hmem.2
+    simp [hkey, htime, hclosed, hlive] at hguard
+  rw [finalAt_append, hnone]
+  rfl
+
+/-- All candidate open rows pass the close guard; the same version-order
+    arguments continue to govern after-images and delete markers. -/
+theorem close_guard_retains_open_rows (t rows : HTable) (k : Key) :
+    filterSortKey (admittedHistoryRows t rows) k openEnd = filterSortKey rows k openEnd := by
+  induction rows with
+  | nil => rfl
+  | cons row rest ih =>
+      by_cases hopen : row.validTo = openEnd
+      · simp [admittedHistoryRows, filterSortKey, hopen, List.filter_cons] at ih ⊢
+        rw [ih]
+      · have hne := hbeq_false_of_ne hopen
+        by_cases hallow : (liveAt t row.key row.validTo).isNone = true
+        · simpa [admittedHistoryRows, filterSortKey, List.filter_cons, hne, hallow] using ih
+        · have hdeny : (liveAt t row.key row.validTo).isNone = false := by
+            cases h : (liveAt t row.key row.validTo).isNone <;> simp_all
+          simpa [admittedHistoryRows, filterSortKey, List.filter_cons, hne, hdeny] using ih
+
 /-- Equation: the UPDATE row set when an open row is visible at the before key. -/
 theorem updateRows_some {t : HTable} {kb : Key} {r : HRow} (ka : Key) (image ts V : Nat)
     (h : openRow t kb = some r) :
