@@ -307,7 +307,9 @@ public class BinLogHistory {
             case POSITION_COLUMN:
                 return struct.getPos();
             case SERVER_ID_COLUMN:
-                return struct.getServerId();
+                // PostgreSQL has no MySQL server ID. The audit sort key is non-nullable.
+                Long serverId = struct.getServerId();
+                return serverId == null ? 0L : serverId;
             case ROW_COLUMN:
                 return struct.getRow();
             case SEQUENCE_COLUMN:
