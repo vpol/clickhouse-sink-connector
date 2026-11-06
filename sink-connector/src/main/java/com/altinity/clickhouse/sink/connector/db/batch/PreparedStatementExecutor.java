@@ -202,7 +202,8 @@ public class PreparedStatementExecutor {
                                     historyHandler.hasDeleteColumn(columnToDataTypeMap),
                                     truncateEvent.getSourceTimestampMillis() / 1000,
                                     historyHandler.resolveVersion(truncateEvent),
-                                    ClickHouseConverter.CDC_OPERATION.TRUNCATE);
+                                    ClickHouseConverter.CDC_OPERATION.TRUNCATE,
+                                    historyHandler.closeIdFor(truncateEvent, columnToDataTypeMap));
                         } catch (SQLException e) {
                             // The bulk close was NOT applied; the batch fails here.
                             throw new RuntimeException(String.format(

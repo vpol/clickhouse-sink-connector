@@ -398,14 +398,13 @@ G-12.04-2).
    also exclude a same-second, same-version predecessor and lose its closed
    version, so the artifact is accepted (observed after a transient batch
    failure in the end-to-end history suite).
-1. **Second granularity of `_valid_to`.** `_valid_to` is a `DateTime`
-   (seconds). Two versions of one key closed **within the same second**
-   share the sorting key `(k, ts)`; under `ReplacingMergeTree` the later
-   one (higher or equal version, later inserted) wins and the earlier closed
-   version is not visible under `FINAL`. The **current-state view is
-   unaffected** — only the as-of history inside that second is coarsened.
-   The theorem `closed_row_visible_at_close_key` states its hypothesis
-   accordingly (`hfresh`: no earlier row of the key was closed at `ts`).
+1. **Second granularity of `_valid_to`.** The DateTime validity columns
+   still measure seconds. On a close-event table, two closes at the same
+   time have distinct keys and both survive. An intermediate state between
+   equal bounds has an empty half-open interval. As-of reads at that
+   second return the final state of the captured changes at that boundary.
+   On the legacy layout only the first retained close of a key at a given
+   second is kept.
 2. **GTID version tie within one millisecond.** On the GTID version path of
    02.01 §3.1 all rows of one transaction inside one millisecond carry **one
    version**. `FINAL` resolves such ties to the later inserted row, so the
@@ -520,10 +519,29 @@ Formal: `Replication.History.retained_close_survives_replay` and
 
 This protects existing closed rows even when they were written by an earlier
 release, have merged, or were recorded by the same event before a retry.
-With second-precision `_valid_to`, two closes of the same key in one second
-still share a destination key. The first live close at that key is retained.
-The change does not reconstruct expired, already overwritten, or
-unrepresentable history.
+
+On a close-event table (12.02 §3.4.1) the destination is
+`(source key, event time, _close_id)`. For embedded PostgreSQL `pgoutput`
+the ID consists of the stable source name and the WAL LSN. UPDATE and
+DELETE of a heap tuple each have their own WAL record. A TRUNCATE uses
+its event coordinates once per affected key. Multi-inserts can share an
+LSN and only write the open key. A transaction ordinal can restart after
+a partial-transaction checkpoint, so only the WAL position is used.
+The same source stream must be used across rewind, regardless of slot name.
+Missing required source coordinates fail the write. Open rows and markers
+use the empty string, so the after image and marker retain their original
+version-ordering behavior. All replay checks use the full close key.
+The legacy guard uses only the source key and event time.
+
+Formal: `Replication.History.postgres_distinct_closes_survive_timestamp_ties`
+and `Replication.History.postgres_open_key_ignores_event_id`.
+
+Verify same-transaction PostgreSQL updates of one key under `FINAL` and
+after physical merge, then restore the earlier checkpoint onto a slot
+retaining the WAL. Compare raw closed rows and their versions before and
+after replay, and query the half-open intervals on either side of the
+commit boundary. Repeat with a drained table migrated from the legacy key
+and with a checkpoint captured after the first write of the transaction.
 
 - **FM-12.03-1 A later statement in the batch fails after an UPDATE or DELETE history statement already ran**
   - **Trigger**: a batch fails after some of its SCD2 statements have run. A later statement hits a retriable ClickHouse error (`TOO_MANY_PARTS` 252, `MEMORY_LIMIT_EXCEEDED` 241, a timeout or reset), a `StaleSchemaCacheException`, or `processRecordsByTopic` returns false. `ClickHouseBatchRunnable` keeps `currentBatch` and re-runs `processBatch` on the same `ClickHouseStruct` objects.

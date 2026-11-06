@@ -78,6 +78,15 @@ public class ClickHouseAutoCreateTableHistoryDdlTest {
     }
 
     @Test
+    public void postgresHistoryAddsCloseIdToSortingKeyOnly() {
+        String ddl = createTable(Map.of("connector.class", "io.debezium.connector.postgresql.PostgresConnector",
+                "replication.history.enable", "true", "replication.history.replication_log_only", "false"));
+        Assert.assertTrue(ddl, ddl.contains("`_close_id` String"));
+        Assert.assertTrue(ddl, ddl.contains("PRIMARY KEY(id) ORDER BY(id,`_valid_to`,`_close_id`)"));
+        Assert.assertTrue(ddl, ddl.contains("PARTITION BY toDate(`_valid_to`)"));
+    }
+
+    @Test
     public void standardModeEmitsNoHistoryColumns() {
         String ddl = createTable(new HashMap<>());
 

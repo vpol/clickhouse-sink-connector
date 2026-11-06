@@ -72,6 +72,24 @@ abbrev HTable := List HRow
 /-- The `_valid_to` sentinel `'2100-01-01 00:00:00'` as UTC epoch seconds. -/
 def openEnd : Nat := 4102444800
 
+/-- PostgreSQL close-event tables add a stable event ID only at closed keys. -/
+def postgresHistorySortKey (row : HRow) (closeId : String) : Key × Nat × String :=
+  (row.key, row.validTo, if row.validTo = openEnd then "" else closeId)
+
+/-- Two events can close at the same second without competing in FINAL. -/
+theorem postgres_distinct_closes_survive_timestamp_ties (a b : HRow) (idA idB : String)
+    (ha : a.validTo ≠ openEnd) (hb : b.validTo ≠ openEnd) (hdifferent : idA ≠ idB) :
+    postgresHistorySortKey a idA ≠ postgresHistorySortKey b idB := by
+  intro hequal
+  have h := congrArg (fun key : Key × Nat × String => key.2.2) hequal
+  exact hdifferent (by simpa [postgresHistorySortKey, ha, hb] using h)
+
+/-- Open versions and delete markers still compete at one key. -/
+theorem postgres_open_key_ignores_event_id (a b : HRow) (idA idB : String)
+    (hkey : a.key = b.key) (ha : a.validTo = openEnd) (hb : b.validTo = openEnd) :
+    postgresHistorySortKey a idA = postgresHistorySortKey b idB := by
+  simp [postgresHistorySortKey, hkey, ha, hb]
+
 /-- Two rows share a sorting key `(pk, _valid_to)`. -/
 def sameSortKey (a b : HRow) : Bool := a.key == b.key && a.validTo == b.validTo
 

@@ -749,6 +749,11 @@ public class PreparedStatementFieldMapper {
         if (!config.getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())) {
             return;
         }
+        // Ordinary open-row INSERTs omit _close_id so ClickHouse stores the empty String default.
+        // A parameter for this column would mean the source tried to populate the reserved name.
+        if (columnNameToIndexMap.containsKey(CLOSE_ID_COLUMN) && config.usesPostgresHistoryCloseIds()) {
+            throw new IllegalStateException("Source column " + CLOSE_ID_COLUMN + " conflicts with PostgreSQL history metadata");
+        }
 
         String sourceTimeZone = "UTC";
         if(config.getString(ClickHouseSinkConnectorConfigVariables.SOURCE_DATETIME_TIMEZONE.toString()) != null){

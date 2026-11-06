@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 
 import static io.debezium.storage.jdbc.offset.JdbcOffsetBackingStoreConfig.OFFSET_STORAGE_PREFIX;
+import static com.altinity.clickhouse.sink.connector.db.ClickHouseDbConstants.CLOSE_ID_COLUMN;
 import static com.altinity.clickhouse.sink.connector.db.ClickHouseDbConstants.IS_DELETED_COLUMN;
 
 /**
@@ -340,6 +341,13 @@ public class DbWriter extends BaseDbWriter {
     private void configureEngineSpecificColumns() {
         if (this.engine == null || this.tableEngineResponse == null) {
             return;
+        }
+        if (this.columnNameToDataTypeMap != null && this.columnNameToDataTypeMap.containsKey(CLOSE_ID_COLUMN)
+                && config.usesPostgresHistoryCloseIds()
+                && (!"String".equals(this.columnNameToDataTypeMap.get(CLOSE_ID_COLUMN))
+                    || !this.sortingKeyColumns.contains(CLOSE_ID_COLUMN))) {
+            throw new IllegalStateException("PostgreSQL history table " + database + "." + tableName
+                    + " requires " + CLOSE_ID_COLUMN + " String in its sorting key");
         }
 
         if (DBMetadata.isReplacingMergeTreeEngine(this.engine)) {

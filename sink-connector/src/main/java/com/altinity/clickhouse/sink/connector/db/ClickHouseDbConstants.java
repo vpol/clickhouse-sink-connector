@@ -97,6 +97,9 @@ public class ClickHouseDbConstants {
      * _valid_from column to the table
      */
     public static final String DELETED_FROM_TIME_COLUMN = "_valid_from";
+
+    /** The source event that closed a row. Open rows use the empty string. */
+    public static final String CLOSE_ID_COLUMN = "_close_id";
     /**
      * The data type of the deleted time column, typically a date time.
      */

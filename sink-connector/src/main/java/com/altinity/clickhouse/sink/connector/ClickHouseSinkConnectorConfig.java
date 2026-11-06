@@ -1,6 +1,7 @@
 package com.altinity.clickhouse.sink.connector;
 
 
+import com.altinity.clickhouse.sink.connector.common.ConnectorType;
 import com.altinity.clickhouse.sink.connector.deduplicator.DeDuplicationPolicy;
 import com.altinity.clickhouse.sink.connector.deduplicator.DeDuplicationPolicyValidator;
 import com.altinity.clickhouse.sink.connector.validators.DatabaseOverrideValidator;
@@ -23,6 +24,14 @@ import static com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConf
  * https://www.confluent.io/blog/write-a-kafka-connect-connector-with-configuration-handling/?_ga=2.60332132.837662403.1644687538-770780523.1642652755
  */
 public class ClickHouseSinkConnectorConfig extends AbstractConfig {
+
+    /** Whether newly created SCD2 tables use the embedded PostgreSQL close-event key. */
+    public boolean usesPostgresHistoryCloseIds() {
+        return getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_ENABLE.toString())
+                && !getBoolean(ClickHouseSinkConnectorConfigVariables.REPLICATION_HISTORY_REPLICATION_LOG_ONLY.toString())
+                && ConnectorType.getConnectorType(this, log) == ConnectorType.POSTGRES
+                && "pgoutput".equalsIgnoreCase(String.valueOf(originals().getOrDefault("plugin.name", "pgoutput")));
+    }
 
     /**
      * Default buffer count value.
