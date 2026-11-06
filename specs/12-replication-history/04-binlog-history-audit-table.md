@@ -86,12 +86,17 @@ Sorting key `(server_id, logfile, position, sequence, _time)`:
 | `host`, `primary_host` | `database.hostname` from the configuration (both columns) | same |
 | `logfile` | `struct.getFile()` or `""` | same |
 | `position` | `struct.getPos()` | same |
-| `server_id` | `struct.getServerId()` | same |
+| `server_id` | `struct.getServerId()` when present, otherwise `0` for sources without a MySQL server ID | same |
 | `row` | `struct.getRow()` | same |
 | `sequence` | §3.2 | same |
 
 `_operation` spelling differs from the SCD2 tables (12.03 §3.7). The
 timezones default to UTC when unset.
+
+PostgreSQL WAL records have no MySQL server ID. Bind the `0` sentinel
+explicitly for that missing connector metadata. The audit table stores
+`server_id` as `UInt32`, and strict NULL binding rejects an absent value
+before the data-table write. Preserve every source-provided server ID.
 
 ### 3.4 When rows are written
 - **DML**: the **first** step of every batch on both executors
@@ -151,7 +156,7 @@ table receives the same coordinates again — collapsed by `FINAL` (§3.2).
 
 ## 5. Verification Criteria
 - `BinLogHistoryTest.testCreateHistoryTableSyntax()`, `BinLogHistoryTest.testCreateHistoryTableSyntaxWithDifferentNames()` — §3.1 golden DDL.
-- `BinLogHistoryTest.kafkaPathUsesRowIndexAsSequence()` — §3.2 `sequence` fallback.
+- `BinLogHistoryTest.kafkaPathUsesRowIndexAsSequence()` — §3.2 `sequence` fallback and §3.3 present and absent `server_id` bindings.
 - `BinLogHistoryIT.testBinLogHistory()` — end to end in mode 2: the table exists with exactly 19 columns of the expected names, `ddl != ''` rows exist for replayed DDL, `_operation = 'DELETE'` rows exist under `FINAL` for a source DELETE (its `_time`-equals-`ts_sec` check is present but not invoked).
 - `ReplicationLogOnlyIT.testReplicationLogOnlyWritesToBinlogHistoryOnly()` — §3.4 in mode 3: rows are written to the audit table while the data table stays empty.
 - `DBMetadataRetryClassificationTest.testTableAlreadyExistsIsNotRetryable()` — `TABLE_ALREADY_EXISTS` / `DATABASE_ALREADY_EXISTS` on the history database are permanent, not retried.

@@ -84,6 +84,16 @@ SELECT <after>                                                                  
 SELECT <marker>  FROM `t` FINAL WHERE <kb> AND `_valid_to` = toDateTime('S','tz') AND `is_deleted` = 0] -- (3) only when kb != ka
 ```
 
+For a table with a configured delete marker, `is_deleted` in the protocol
+denotes the marker resolved from the destination engine. Preserve any source
+column named `is_deleted` when the engine uses a different marker. Close,
+open, key-change, and bulk-close rows all use the same resolved marker.
+
+Decode PostgreSQL variable-scale numeric keys to their exact decimal values
+before matching either image. Compare decimal keys by value and render the
+close predicate with a string cast to the stored decimal type. Bind decimal
+parameters inside the after-image cast as strings to retain their precision.
+
 **Key unchanged (`kb = ka = k`) — two SELECTs:**
 
 | SELECT | data columns | `_valid_from` | `_valid_to` | `is_deleted` | `_version` | `_operation` |

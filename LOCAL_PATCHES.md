@@ -90,6 +90,22 @@ git switch -c patched/<version> <version>
 git cherry-pick <previous-shared-replacing-merge-tree-commit>
 ```
 
+### Port to 2.11.0
+
+`patched/2.11.0` starts at the upstream `2.11.0` tag (`f6474042d`),
+which includes the SCD2 changes from #1511. The port starts from the 18
+commits in `3c0759b1f..patched/2.10.3`. The cherry-picked commits record
+their original hashes. Two offset patches are covered by the release:
+
+- `834efae80`: upstream #1471 releases written batches to its offset FIFO
+  without executing the writes again while their offsets wait.
+- `6eb8873e7`: upstream #1467 marks the final handed-off data record as
+  terminal even when the source batch ends with a tombstone or control record.
+
+The history port keeps the upstream history version domain and key-change
+protocol. It carries forward the fork's configured delete markers, PostgreSQL
+timestamp fallback, and exact decimal key predicates and bindings.
+
 ### Port to 2.10.3
 
 `patched/2.10.3` retained its existing base `3c0759b1f`, including the
