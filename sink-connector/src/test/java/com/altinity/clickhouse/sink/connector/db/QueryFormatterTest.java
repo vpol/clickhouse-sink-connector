@@ -429,16 +429,14 @@ public class QueryFormatterTest {
     }
 
     /**
-     * Spec 02.01 section 3.5 e: a temporal primary-key column cannot be rendered
-     * from the raw record value (epoch days / millis), so the previous history row
-     * would silently never be closed (DateTime) or the statement would fail with
-     * Code 43 (Date). Building the statement is refused, loudly.
+     * Spec 02.01 section 3.5 e: a raw number without a Debezium logical
+     * type cannot distinguish days, milliseconds and microseconds.
      */
     @Test
-    public void temporalPrimaryKeyColumnIsRefusedNotSilentlyUnmatched() {
+    public void untypedTemporalPrimaryKeyIsRefused() {
         QueryFormatter qf = new QueryFormatter();
         for (String temporal : new String[]{"Date", "Date32", "DateTime", "DateTime64(6, 'UTC')",
-                "Nullable(DateTime64(3))"}) {
+                "Nullable(DateTime64(3))", "Time", "Time64(6)"}) {
             Map<String, String> columns = historyColumns();
             columns.put("valid_from", temporal);
             Map<String, Object> key = employeeKey(1001);

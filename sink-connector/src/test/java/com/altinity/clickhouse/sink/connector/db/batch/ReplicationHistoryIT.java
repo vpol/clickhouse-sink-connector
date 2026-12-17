@@ -4,15 +4,19 @@ import com.altinity.clickhouse.sink.connector.ZoneFixtures;
 import com.altinity.clickhouse.sink.connector.ClickHouseSinkConnectorConfig;
 import com.altinity.clickhouse.sink.connector.converters.ClickHouseConverter.CDC_OPERATION;
 import com.altinity.clickhouse.sink.connector.db.DBMetadata;
+import com.altinity.clickhouse.sink.connector.metadata.DataTypeRange;
 import com.altinity.clickhouse.sink.connector.model.BlockMetaData;
 import com.altinity.clickhouse.sink.connector.model.ClickHouseStruct;
 import com.clickhouse.jdbc.ClickHouseDataSource;
 import io.debezium.data.VariableScaleDecimal;
+import io.debezium.time.Date;
+import io.debezium.time.MicroTimestamp;
 import org.apache.kafka.connect.data.Decimal;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.ClickHouseContainer;
@@ -119,6 +123,63 @@ class ReplicationHistoryIT {
             assertEquals(1, count(connection, table, keyA + " AND _operation='D' AND _is_deleted=1"));
             assertEquals(1, count(connection, table, keyB + " AND name='Bob' AND _version=1"));
             assertEquals(1, count(connection, table, keyB));
+        }
+    }
+
+    @Test
+    void dateAndTimestampKeysCloseOnlyTheMatchingVersion() throws Exception {
+        var config = new ClickHouseSinkConnectorConfig(ZoneFixtures.withZones(Map.of("replication.history.enable", "true",
+                "connector.class", "io.debezium.connector.postgresql.PostgresConnector",
+                "replacingmergetree.delete.column", "_is_deleted")));
+        Map<String, String> columns = new LinkedHashMap<>();
+        columns.put("day", "Date32");
+        columns.put("event_time", "DateTime64(6, 'UTC')");
+        columns.put("name", "String");
+        columns.put("_valid_from", "DateTime");
+        columns.put("_valid_to", "DateTime");
+        columns.put("_operation", "String");
+        columns.put("_version", "UInt64");
+        columns.put("_is_deleted", "UInt8");
+        Schema schema = SchemaBuilder.struct().field("day", Date.schema())
+                .field("event_time", MicroTimestamp.schema()).field("name", Schema.STRING_SCHEMA).build();
+        long micros = 1705276800123456L;
+        Struct first = new Struct(schema).put("day", -1).put("event_time", micros).put("name", "first");
+        Struct next = new Struct(schema).put("day", -1).put("event_time", micros).put("name", "next");
+        Struct otherDay = new Struct(schema).put("day", 0).put("event_time", micros).put("name", "other day");
+        Struct otherTime = new Struct(schema).put("day", -1).put("event_time", micros + 1).put("name", "other time");
+        try (Connection connection = new ClickHouseDataSource(CLICKHOUSE.getJdbcUrl())
+                .getConnection(CLICKHOUSE.getUsername(), CLICKHOUSE.getPassword());
+             var statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE daily (" + columns.entrySet().stream()
+                    .map(c -> "`" + c.getKey() + "` " + c.getValue()).collect(java.util.stream.Collectors.joining(","))
+                    + ") ENGINE=ReplacingMergeTree(_version,_is_deleted) ORDER BY (day,event_time,_valid_to)");
+            long start = 1789992000L;
+            for (var event : List.of(record(null, first, CDC_OPERATION.CREATE, start),
+                    record(null, otherDay, CDC_OPERATION.CREATE, start + 1),
+                    record(null, otherTime, CDC_OPERATION.CREATE, start + 2),
+                    record(first, next, CDC_OPERATION.UPDATE, start + 3),
+                    record(next, null, CDC_OPERATION.DELETE, start + 4))) {
+                event.setPrimaryKey(new ArrayList<>(List.of("day", "event_time")));
+                execute(connection, config, columns, "_is_deleted", event, "daily");
+                if (event.getCdcOperation() == CDC_OPERATION.CREATE) {
+                    continue;
+                }
+                record Version(String day, long micros, String name, long validTo) {}
+                List<Version> rows = new ArrayList<>();
+                try (var result = statement.executeQuery("SELECT toString(day),toUnixTimestamp64Micro(event_time),"
+                        + "name,toUnixTimestamp(_valid_to) FROM daily FINAL WHERE _is_deleted=0 ORDER BY name")) {
+                    while (result.next()) {
+                        rows.add(new Version(result.getString(1), result.getLong(2), result.getString(3), result.getLong(4)));
+                    }
+                }
+                long open = DataTypeRange.DATETIME32_MAX_TTL;
+                long end = event.getCdcOperation() == CDC_OPERATION.UPDATE ? open : start + 4;
+                assertEquals(List.of(
+                        new Version("1969-12-31", micros, "first", start + 3),
+                        new Version("1969-12-31", micros, "next", end),
+                        new Version("1970-01-01", micros, "other day", open),
+                        new Version("1969-12-31", micros + 1, "other time", open)), rows);
+            }
         }
     }
 

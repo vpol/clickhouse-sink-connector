@@ -14,6 +14,10 @@ import com.altinity.clickhouse.sink.connector.model.ClickHouseStruct;
 import com.clickhouse.data.ClickHouseDataType;
 import com.google.common.annotations.VisibleForTesting;
 import io.debezium.data.VariableScaleDecimal;
+import io.debezium.time.Date;
+import io.debezium.time.MicroTimestamp;
+import io.debezium.time.Timestamp;
+import io.debezium.time.ZonedTimestamp;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Struct;
@@ -360,6 +364,13 @@ public class ReplicationHistoryHandler {
             boolean sameValue = beforeValue instanceof BigDecimal before && afterValue instanceof BigDecimal after
                     ? before.compareTo(after) == 0 : Objects.deepEquals(beforeValue, afterValue);
             keyChanged |= !sameValue;
+            // A Long alone cannot tell the close predicate which timestamp converter to use.
+            String logicalType = closeImage.schema().field(column).schema().name();
+            if (Date.SCHEMA_NAME.equals(logicalType) || Timestamp.SCHEMA_NAME.equals(logicalType)
+                    || MicroTimestamp.SCHEMA_NAME.equals(logicalType) || ZonedTimestamp.SCHEMA_NAME.equals(logicalType)) {
+                beforeValue = new QueryFormatter.TemporalKey(logicalType, beforeValue, sourceTimeZone,
+                        serverTimeZone, rangePolicy);
+            }
             primaryKey.put(column, beforeValue);
         }
 

@@ -1,18 +1,26 @@
 package com.altinity.clickhouse.sink.connector.db;
 
 import com.altinity.clickhouse.sink.connector.converters.ClickHouseConverter;
+import com.altinity.clickhouse.sink.connector.converters.ClickHouseDataTypeMapper;
+import com.altinity.clickhouse.sink.connector.converters.DebeziumConverter;
 import com.altinity.clickhouse.sink.connector.model.KafkaMetaData;
+import com.clickhouse.data.ClickHouseColumn;
+import com.clickhouse.data.ClickHouseDataType;
 import com.clickhouse.data.ClickHouseUtils;
+import io.debezium.time.Date;
+import io.debezium.time.MicroTimestamp;
+import io.debezium.time.Timestamp;
+import io.debezium.time.ZonedTimestamp;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.kafka.connect.data.Field;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
+import java.time.ZoneId;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -261,40 +269,31 @@ public class QueryFormatter {
         }
     }
 
-    /**
-     * Formats a parameter placeholder for use in SQL based on the ClickHouse data type.
-     * DECIMAL types are wrapped with CAST function, DateTime/DateTime64 types are wrapped
-     * with toDateTime/toDateTime64 functions to ensure proper type handling.
-     *
-     * @param dataType the ClickHouse data type
-     * @return the formatted parameter placeholder (e.g., "?", "CAST(?, 'Decimal(10, 2)')", "toDateTime(?)")
-     */
-    private String formatParameterPlaceholder(String dataType) {
+    /** Apply the same target conversion to an after-image parameter and a quoted history key. */
+    private String formatTypedExpression(String expression, String dataType) {
         if (dataType == null) {
-            return "?";
+            return expression;
         }
-        String upperDataType = dataType.toUpperCase();
-        // Check DateTime64 before DateTime since "DateTime64" contains "DateTime"
-        // Check Date32 before Date since "Date32" contains "Date"
-        if (upperDataType.contains("DATETIME64")) {
-            // Extract precision and optional timezone from DateTime64(precision)
-            // or DateTime64(precision, 'timezone')
-            String precision = extractDateTime64Precision(dataType);
-            String tz = extractDateTime64Timezone(dataType);
-            if (tz != null) {
-                return "toDateTime64(?, " + precision + ", '" + tz + "')";
+        String base = unwrapTypeModifiers(dataType);
+        String upper = base.toUpperCase(Locale.ROOT);
+        if (upper.startsWith("DATETIME")) {
+            String zone = extractDateTimeTimezone(base);
+            String zoneArg = zone == null ? "" : ", '" + zone + "'";
+            if (upper.startsWith("DATETIME64")) {
+                return "toDateTime64(" + expression + ", " + extractDateTime64Precision(base) + zoneArg + ")";
             }
-            return "toDateTime64(?, " + precision + ")";
-        } else if (upperDataType.contains("DATETIME")) {
-            return "toDateTime(?)";
-        } else if (upperDataType.contains("DATE32")) {
-            return "toDate32(?)";
-        } else if (upperDataType.contains("DATE")) {
-            return "toDate(?)";
-        } else if (upperDataType.contains("DECIMAL") || upperDataType.contains("UUID")) {
-            return "CAST(?, '" + dataType + "')";
+            return "toDateTime(" + expression + zoneArg + ")";
         }
-        return "?";
+        if (upper.equals("DATE32")) {
+            return "toDate32(" + expression + ")";
+        }
+        if (upper.equals("DATE")) {
+            return "toDate(" + expression + ")";
+        }
+        if (upper.contains("DECIMAL") || upper.contains("UUID")) {
+            return "CAST(" + expression + ", '" + dataType + "')";
+        }
+        return expression;
     }
 
     /**
@@ -322,13 +321,13 @@ public class QueryFormatter {
     }
 
     /**
-     * Extracts the timezone from a DateTime64 data type string.
+     * Extracts the timezone from a DateTime or DateTime64 data type string.
      * Handles formats like "DateTime64(3, 'UTC')" or "Nullable(DateTime64(6, 'UTC'))".
      *
      * @param dataType the DateTime64 data type string
      * @return the timezone string (e.g. "UTC"), or null if no timezone is specified
      */
-    private String extractDateTime64Timezone(String dataType) {
+    private String extractDateTimeTimezone(String dataType) {
         // Look for single-quoted timezone: DateTime64(6, 'UTC')
         int singleQuoteStart = dataType.indexOf('\'');
         if (singleQuoteStart == -1) {
@@ -380,11 +379,11 @@ public class QueryFormatter {
 
     /**
      * Formats a value as a SQL literal for use in static SELECT expressions (no parameters).
-     * Handles NULL, Decimal (CAST), string types (quoted/escaped), Date/DateTime, and other types.
+     * Handles NULL, Decimal (CAST) and string types (quoted/escaped).
      *
      * @param value    the value (may be null)
      * @param dataType the ClickHouse data type
-     * @return SQL literal expression (e.g. "NULL", "'x'", "CAST(57.46, 'Decimal(10, 2)')", "toDateTime('2026-02-09 11:26:47', 'America/Chicago')")
+     * @return SQL literal expression (e.g. "NULL", "'x'", "CAST('57.46', 'Decimal(10, 2)')")
      */
     private String formatLiteralForSql(Object value, String dataType) {
         if (value == null) {
@@ -400,19 +399,6 @@ public class QueryFormatter {
                 : value.toString();
             numLiteral = numLiteral.replace("'", "''");
             return "CAST('" + numLiteral + "', '" + dataType + "')";
-        }
-        if (upperDataType.contains("DATETIME64") || upperDataType.contains("DATETIME")) {
-            String ts = value.toString().replace("'", "''");
-            return "toDateTime('" + ts + "')";
-        }
-        if (upperDataType.contains("DATE32") || upperDataType.contains("DATE")) {
-            if (value instanceof Number) {
-                int epochDays = ((Number) value).intValue();
-                String dateStr = LocalDate.ofEpochDay(epochDays).format(DateTimeFormatter.ISO_LOCAL_DATE);
-                return "toDate('" + dateStr + "')";
-            }
-            String d = value.toString().replace("'", "''");
-            return "toDate('" + d + "')";
         }
         if (upperDataType.contains("STRING") || upperDataType.contains("FIXEDSTRING")
                 || upperDataType.contains("ENUM") || upperDataType.contains("UUID")) {
@@ -671,38 +657,58 @@ public class QueryFormatter {
         StringBuilder predicate = new StringBuilder();
         for (Map.Entry<String, Object> column : primaryKey.entrySet()) {
             String dataType = columnNameToDataTypeMap.get(column.getKey());
-            refuseUnrenderableKeyColumn(tableName, column.getKey(), dataType);
             if (predicate.length() > 0) {
                 predicate.append(" AND ");
             }
             predicate.append(quoteIdentifier(column.getKey())).append("=")
-                    .append(formatValueForSql(column.getValue(), dataType));
+                    .append(formatKeyValue(tableName, column.getKey(), column.getValue(), dataType));
         }
         return predicate.toString();
     }
 
-    /**
-     * Refuses a primary-key column whose record value this predicate cannot render
-     * as the value stored in the column (spec 02.01 section 3.5 e). A temporal key
-     * arrives as the raw Debezium value -- epoch days for a Date, epoch millis or
-     * micros for a DateTime -- and ClickHouse either rejects the comparison
-     * ({@code Date = 19737}: Code 43) or, for DateTime, reads the number as
-     * SECONDS and matches nothing, so the previous history row is silently never
-     * closed. Failing here is loud; writing a second open row is not.
-     */
-    private static void refuseUnrenderableKeyColumn(String tableName, String column, String dataType) {
+    /** The source type selects the unit. The destination type selects the SQL conversion (02.01 §3.5 e). */
+    public record TemporalKey(String logicalType, Object value, ZoneId sourceZone, ZoneId serverZone,
+                              DebeziumConverter.RangePolicy policy) {
+    }
+
+    private String formatKeyValue(String tableName, String column, Object value, String dataType) {
         if (dataType == null) {
             throw new IllegalStateException("History mode cannot close the previous row of " + tableName
                     + ": primary key column `" + column + "` is not a column of the table (spec 02.01 section 3.5 e)");
         }
-        String base = unwrapTypeModifiers(dataType).toUpperCase();
-        if (base.startsWith("DATE") || base.startsWith("TIME")) {
-            throw new IllegalStateException("History mode cannot close the previous row of " + tableName
-                    + ": primary key column `" + column + "` is " + dataType + ", and a temporal key value "
-                    + "cannot be matched against the stored column without the insert path's conversion. "
-                    + "Replicate this table without replication.history.enable, or key it on non-temporal "
-                    + "columns (spec 02.01 section 3.5 e)");
+        String base = unwrapTypeModifiers(dataType);
+        String upper = base.toUpperCase(Locale.ROOT);
+        if (!upper.startsWith("DATE") && !upper.startsWith("TIME")) {
+            return formatValueForSql(value instanceof TemporalKey key ? key.value() : value, dataType);
         }
+        if (value instanceof TemporalKey key && upper.startsWith("DATE")) {
+            ClickHouseColumn target = ClickHouseColumn.of(column, base);
+            ClickHouseDataType type = target.getDataType();
+            ZoneId zone = ClickHouseDataTypeMapper.columnTimeZoneOf(target);
+            String converted = null;
+            if ((type == ClickHouseDataType.Date || type == ClickHouseDataType.Date32)
+                    && Date.SCHEMA_NAME.equals(key.logicalType()) && key.value() instanceof Integer) {
+                converted = DebeziumConverter.DateConverter.convert(key.value(), type, key.policy()).toString();
+            } else if (type == ClickHouseDataType.DateTime || type == ClickHouseDataType.DateTime64) {
+                if (Timestamp.SCHEMA_NAME.equals(key.logicalType()) && key.value() instanceof Long) {
+                    converted = DebeziumConverter.TimestampConverter.convert(key.value(), type, key.sourceZone(),
+                            key.serverZone(), zone, key.policy());
+                } else if (MicroTimestamp.SCHEMA_NAME.equals(key.logicalType()) && key.value() instanceof Long) {
+                    converted = DebeziumConverter.MicroTimestampConverter.convert(key.value(), key.sourceZone(),
+                            key.serverZone(), type, zone, key.policy());
+                } else if (ZonedTimestamp.SCHEMA_NAME.equals(key.logicalType()) && key.value() instanceof String) {
+                    converted = DebeziumConverter.ZonedTimestampConverter.convert(key.value(),
+                            zone == null ? key.serverZone() : zone, type, key.policy());
+                }
+            }
+            if (converted != null) {
+                // Use exactly the expression that parses the after image, including scale and zone.
+                return formatTypedExpression(formatValueForSql(converted, "String"), base);
+            }
+        }
+        throw new IllegalStateException("History mode cannot close the previous row of " + tableName
+                + ": primary key column `" + column + "` is " + dataType
+                + " and lacks a compatible Debezium date or timestamp value (spec 02.01 section 3.5 e)");
     }
 
     /** {@code Nullable(LowCardinality(String))} -> {@code String}: the type a value is compared as. */
@@ -1043,8 +1049,8 @@ public class QueryFormatter {
                 selectExpr = String.format("'%s' as `%s`", cdcOperation.getOperation(), columnName);
                 // NO parameter binding - hardcoded in SQL
             } else {
-                // Data columns use parameter binding (with CAST for DECIMAL types)
-                selectExpr = formatParameterPlaceholder(dataType) + " as `" + columnName + "`";
+                // The after image and the key predicate must parse the same temporal value.
+                selectExpr = formatTypedExpression("?", dataType) + " as `" + columnName + "`";
                 colNameToIndexMap.put(columnName, parameterIndex++);
             }
             colNamesDelimitedForAfterSelect.append(selectExpr).append(",");
