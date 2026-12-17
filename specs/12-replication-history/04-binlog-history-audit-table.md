@@ -86,7 +86,7 @@ Sorting key `(server_id, logfile, position, sequence, _time)`:
 | `host`, `primary_host` | `database.hostname` from the configuration (both columns) | same |
 | `logfile` | `struct.getFile()` or `""` | same |
 | `position` | `struct.getPos()` | same |
-| `server_id` | `struct.getServerId()` | same |
+| `server_id` | `struct.getServerId()` when present, otherwise `0` for sources without a MySQL server ID | same |
 | `row` | `struct.getRow()` | same |
 | `sequence` | §3.2 | same |
 
@@ -114,6 +114,11 @@ Sorting key `(server_id, logfile, position, sequence, _time)`:
 - Tests: `BinLogHistoryTest.historyInstantsAreEpochExactInEveryZone()`,
   `QueryFormatterTest.historyInstantLiteralsAreEpochSeconds()`,
   `ReplicationHistoryHandlerTest.openRowSentinelIsOneInstantInEveryPosition()`.
+
+PostgreSQL WAL records have no MySQL server ID. Bind the `0` sentinel
+explicitly for that missing connector metadata. The audit table stores
+`server_id` as `UInt32`, and strict NULL binding rejects an absent value
+before the data-table write. Preserve every source-provided server ID.
 
 ### 3.4 When rows are written
 - **DML**: the **first** step of every batch on both executors
@@ -190,7 +195,7 @@ table receives the same coordinates again — collapsed by `FINAL` (§3.2).
 
 ## 5. Verification Criteria
 - `BinLogHistoryTest.testCreateHistoryTableSyntax()`, `BinLogHistoryTest.testCreateHistoryTableSyntaxWithDifferentNames()` — §3.1 golden DDL.
-- `BinLogHistoryTest.kafkaPathUsesRowIndexAsSequence()` — §3.2 `sequence` fallback.
+- `BinLogHistoryTest.kafkaPathUsesRowIndexAsSequence()` — §3.2 `sequence` fallback and §3.3 present and absent `server_id` bindings.
 - `BinLogHistoryTest.timeColumnBindsTheInstantAsEpochTextForEveryZoneCombination()`, `timeColumnKeepsTheSecondOccurrenceOfAnOverlapHour()`, `timeColumnBindsDigitsInTheSecondBeforeTheEpoch()`, `timeColumnIgnoresEmptyZoneNames()` — T1: the bound `_time` is the epoch text of `ts_ms` for equal and different source/server zones, for an overlap-hour instant and for empty zone names.
 - `DebeziumConverterTest.instantEpochTextRendersTheInstantUnchanged()`, `instantEpochTextBindsDigitsInTheSecondBeforeTheEpoch()` — T1 helper contract, including the digits fallback in the unbindable second.
 - `specs/lean/HistoryTimeInstant.lean`, `specs/dafny/HistoryTimeInstant.dfy`, `specs/tla/HistoryTimeInstant.tla` (with `.cfg`), `specs/hypothesis/test_history_time_instant.py` — T1 checked four ways over one model of `instantEpochText`. Lean and Dafny prove, for every integer `ts_ms`, that the epoch text is read back exactly (six fraction digits hold a millisecond instant without truncation), that the digits fallback fires exactly for `-1000 < ts_ms < 0` and is exact there, that the UTC digits the old code bound are read `offset` late in a zone of fixed offset (18000 s in `America/Chicago` summer, 21600 s in winter), and that the second occurrence of a fall-back hour is not storable as digits but is as epoch text. TLC checks the same invariants exhaustively for every millisecond from -2200 to 2200 and for four zones on a coarse clock (it proves only inside those bounds). The Hypothesis file is a model of the Java, not the Java: it is pinned to the values `DebeziumConverterTest` asserts and takes zone transitions from the system tz database. Run: `lean specs/lean/HistoryTimeInstant.lean`; `dafny verify specs/dafny/HistoryTimeInstant.dfy`; `java -cp tla2tools.jar tlc2.TLC -config specs/tla/HistoryTimeInstant.cfg specs/tla/HistoryTimeInstant.tla`; `pytest specs/hypothesis`. The Lean file uses core only and builds with Lean 4.34.1 (it is not part of `formal_specs/lean`, whose toolchain is pinned separately).

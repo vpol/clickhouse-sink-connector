@@ -39,6 +39,33 @@ After step 3, `DbWriter.requireReplacingMergeTreeColumns` checks a ReplacingMerg
 
 Both used to be skipped silently at bind time (the column was bound "if present"). Names are matched case-insensitively in the writer check, like the rest of the column map. Each message names the table, the resolved column and the table's columns, and states the remediation (declare `ReplacingMergeTree(<version>, <delete>)` with both columns present, point `replacingmergetree.delete.column` at the existing column, or set `ignore_delete=true`).
 
+#### 3.2.1 Generated engine metadata on existing tables
+
+Before applying the guard on initialization or schema refresh, the writer makes
+resolved ReplacingMergeTree version and delete columns writable when their
+catalog kind is `MATERIALIZED`. The engine names the version column and, for a
+two-argument engine, the delete column. An ordinary one-argument engine has no delete marker (08.06).
+For the fork's legacy generated metadata pair, preserve logical deletes
+using the configured marker or `is_deleted` fallback only with generated
+version and flag metadata. The same layout remains identifiable after
+conversion to DEFAULT and a restart. This also
+applies to connector-owned metadata absent from the source record.
+
+The writer uses the table-scoped enforcement lock and verified metadata-only
+`MATERIALIZED` to `DEFAULT` conversion of Spec 08.04 §3.2, preserving each
+expression and re-reading the writable map before validation. Missing, ALIAS,
+or unconvertible columns remain subject to §3.2. Log successful conversions
+and state that stored versions and previously missed DELETEs need separate
+reconciliation. No target row or engine definition is rewritten by the DDL.
+
+`DbWriterTest.generatedMetadataSurvivesRefresh()` checks the legacy pair
+(`toUnixTimestamp64Nano(now64(9))` on the version and `0` on the UInt8 marker)
+beside a bare table with an ordinary source column. The live regression
+starts with the original one-argument `segments` table,
+checks that an existing part is preserved, and verifies exact INSERT, UPDATE,
+and DELETE results and a durable offset. Legacy one-argument consumers still
+filter `is_deleted=0` after deduplication.
+
 ---
 
 ## 4. Invariants Preserved

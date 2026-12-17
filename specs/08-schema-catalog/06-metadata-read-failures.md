@@ -35,7 +35,7 @@ A read of `system.columns` that cannot be completed must not return an empty col
 
 ### 3.5 Callers raise the failure
 - A `ColumnMetadataUnavailableException` from a column read is never caught and logged by a caller that goes on with the previous map. This covers the re-read after a schema-evolution ALTER (the AFTER-record branch of `GroupInsertQueryWithBatchRecords`), the re-read after an `ADD COLUMN` in the staleness check, and `DbWriter` construction.
-- The number of re-reads on the AFTER-record branch is unchanged by this spec: under `schema.evolution=true` the base code re-reads the column list once per AFTER record. Reducing that count is a separate change, not part of this contract.
+- A cached schema covering all source fields needs no second lookup with `schema.evolution=true` (04.06). A missing column triggers the same verified read and, where needed, ADD COLUMN and re-read for both INSERT and UPDATE.
 - The ALTER itself keeps its behaviour: `ClickHouseAlterTable.alterTable` logs its own failure and returns. The staleness check that follows reports the column as missing if it is still missing, so an ALTER that did not take effect still fails the batch.
 - A `DbWriter` whose construction failed on a column read is not returned. The exception propagates out of `ClickHouseBatchRunnable.getDbWriterForTable`, no writer is cached for the table, and the next lookup reads ClickHouse again.
 
@@ -56,7 +56,7 @@ A read of `system.columns` that cannot be completed must not return an empty col
 - `DBMetadataColumnReadTest.successfulReadClosesItsStatementAndResultSet()` — §3.3: one statement and one result set, both closed (pre-fix: neither is closed).
 - `DBMetadataColumnReadTest.aliasColumnsNeedNoSecondQuery()` — §3.2: one listing query per read, MATERIALIZED column excluded.
 - `DBMetadataColumnReadTest.aliasHelperRaisesWhenUnreadable()`, `DBMetadataColumnReadTest.aliasHelperReturnsAliasNames()` — §3.2: the alias helper raises on exhaustion and returns the alias names it reads.
-- `SchemaCacheFailureModesTest.schemaEvolutionReReadFailureIsRaised()` — §3.5: a refused column re-read on the schema-evolution branch, with every column the record carries already cached, raises `ColumnMetadataUnavailableException` (pre-fix: logged and the previous map kept).
+- `SchemaCacheFailureModesTest.schemaEvolutionSkipsCatalogForCachedColumns()` — §3.5 verifies complete schemas avoid catalog reads. `addColumnReReadFailureIsRaisedNotReportedAsMissing()` verifies a refused re-read after ADD COLUMN fails the batch with its metadata cause.
 - `SchemaCacheFailureModesTest.addColumnReReadFailureIsRaisedNotReportedAsMissing()` — §3.5: a refused re-read after the evolve-branch ADD COLUMN surfaces as `StaleSchemaCacheException` with `ColumnMetadataUnavailableException` as its cause, not as `MissingTargetColumnException` (pre-fix: the read failure is reported as a missing column).
 - `FailedMetadataBuildNotCachedTest.constructorRaisesUnreadableColumnList()`, `FailedMetadataBuildNotCachedTest.failedBuildIsNotServedFromTheCache()` — §3.5: `DbWriter` construction raises, and the next lookup reads ClickHouse again (pre-fix: a half-built writer is returned and cached).
 

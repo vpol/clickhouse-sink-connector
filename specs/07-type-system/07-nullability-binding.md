@@ -55,13 +55,15 @@ exactly the failure §3.2 forbids at the bind layer, reintroduced one layer down
 
 Rule (`BaseDbWriter.createConnection`, helper `customSettings`):
 1. The connector's default `custom_settings` are
-   `input_format_null_as_default=0,allow_experimental_object_type=1,insert_allow_materialized_columns=1`.
+   `input_format_null_as_default=0,insert_allow_materialized_columns=1`.
+   Strip `allow_experimental_object_type` case-insensitively before merging.
+   ClickHouse Cloud rejects changes to that setting.
 2. When `clickhouse.jdbc.settings` is configured, it is merged key-by-key over
    `DEFAULT_CUSTOM_SETTINGS`: every user entry is kept in the user's order and
    every default key the user did not mention is appended (entries are split
    with `split("=", 2)` and trimmed; empty entries are skipped). A user entry
    overrides the default for that one key only, so an unrelated setting such as
-   `async_insert=1` no longer drops `allow_experimental_object_type=1`,
+   `async_insert=1` keeps
    `insert_allow_materialized_columns=1` or `input_format_null_as_default=0`.
    A user who sets a default key explicitly (either value) is honoured — the
    choice is then visible in the configuration, not silent. The INFO line is
@@ -170,8 +172,7 @@ deprecated and ignored.
   the modified-field list excludes the NULL-with-default column.
 - `JdbcCustomSettingsTest.defaultSettingsDisableNullAsDefault()` — §3.2.1
   rule 1: with no `clickhouse.jdbc.settings`, the effective `custom_settings`
-  contain `input_format_null_as_default=0` and keep the two pre-existing
-  settings (pre-fix code emits only the latter two).
+  contain `input_format_null_as_default=0` and `insert_allow_materialized_columns=1`.
 - `JdbcCustomSettingsTest.userSettingsWithoutTheKeyGetItAppended()` — rule 2:
   `async_insert=1` is merged with the defaults: the user entry comes first and
   every default key not mentioned is appended, including

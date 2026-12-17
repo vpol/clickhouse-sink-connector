@@ -159,3 +159,24 @@ The mathematical proof assistant files are located in `formal_specs/lean/`:
 - `Replication.Invariants`: Formal mathematical definitions of invariants.
 - `Replication.Proofs`: Complete machine-checked proofs of convergence and consistency.
 - `Replication.History`: SCD2 write protocol and replication-log-only routing (Domain 12) — open-row convergence, validity continuity, and machine-checked witnesses of the recorded gaps.
+
+## Local 2.11.1 compatibility series
+
+1. Carry forward the complete fork delta from 2.11.0 through d9d9231cf and
+   the local temporal-key correction in 02.01 and 12.03. Keep the 2.11.1
+   version floor, epoch-second validity bounds, metadata and DDL error
+   classification, offset barriers and the bare-engine rules in 08.06.
+2. Keep the shared replacing engine on the replacing write and key-move
+   paths. Preserve Cloud JDBC filtering, pool minimum idle, Debezium 3
+   storage keys, bounded deduplication, array binding, metadata refresh
+   only on schema misses, evolution on PostgreSQL UPDATE, ignored deletes,
+   generated metadata, audit NULLs, decimal keys, configurable markers,
+   PostgreSQL close identity and replay protection. Reuse 2.11.1 equivalents
+   when present. Keep the history proof and regression tests in step with
+   epoch literals, resolved marker handling and the new writer API.
+3. Compare each changed path with both parents. Verify I1–I9 and I11–I15
+   with the JVM regressions (including the intended JDBC retry failure),
+   live source and ClickHouse value checks, Lean, spec and review gates.
+   Fail closed on missing targets and unsupported temporal keys as in the
+   component specifications. No offset reset, schema migration or deployment
+   is part of the port.

@@ -66,6 +66,11 @@ in domains 04, 05 and 07 continues to define the output.
 
 ## 3. Operational Specification
 
+For the local 2.11.1 port, use the same schema check on INSERT and UPDATE.
+Resolve missing columns on the after image through the existing verified
+ALTER and cache invalidation path. A consistent schema needs no ALTER or
+second catalog read. Each template keeps its own verified map.
+
 ### 3.1 The INSERT template is built once per key per batch
 
 For a record `r` grouped by `updateQueryToRecordsMap`, the template

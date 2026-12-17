@@ -60,6 +60,7 @@ paths**:
 |---|---|
 | `_valid_from` | `DateTime[('<tz>')] DEFAULT 4102444800` |
 | `_valid_to` | `DateTime[('<tz>')] DEFAULT 4102444800` |
+| `_close_id` | `String` on embedded PostgreSQL `pgoutput` SCD2 tables with the close-event key (§3.4.1) |
 | `_operation` | `LowCardinality(String)` |
 | `is_deleted` | `UInt8` (record path: emitted here, then **not** repeated with the engine columns; DDL path: emitted with the engine columns, as in standard mode) |
 | `_version` | `UInt64` — every row of the table, whichever statement or release wrote it, carries the **history version domain** of 12.03 §3.5.1: the snowflake encoding of the event's ordering key (`ReplicationHistoryHandler.historyVersion`) |
@@ -106,6 +107,39 @@ never collapse into each other, while the open row `(k, sentinel)` is
 superseded by any later row at the same `(k, sentinel)` with a higher
 `_version` (12.03). The history columns are excluded from the keyless
 fallback key (`isConnectorColumn`; 06.05 §3.6 item 1, 08.05 §3.2 item 3).
+
+#### 3.4.1 Close-event key for embedded PostgreSQL
+
+New SCD2 tables created by the embedded PostgreSQL connector using `pgoutput` append
+`_close_id String` and use `ORDER BY (k1,...,kn,_valid_to,_close_id)`.
+The current row and its delete marker share the empty string at the open
+sentinel. Each closed row carries the nonempty identity of the CDC event
+that closed it (12.03 §7.1). `PRIMARY KEY`, the validity column types,
+partitioning, and TTL retain their existing definitions. `_close_id`
+is reserved connector metadata in this layout.
+
+Existing PostgreSQL tables without this column continue with the legacy
+key. To migrate, drain the sink, preserve the durable checkpoint, stop the
+writer, and issue the two changes in a single metadata-only ALTER:
+
+```sql
+ALTER TABLE binlog_history.transactions
+    ADD COLUMN _close_id String,
+    MODIFY ORDER BY (transaction_id, _valid_to, _close_id);
+```
+
+Resume with a writer that supports the new key. The existing rows retain
+their stored values and read the new column as the empty string. Before
+rewinding across this cutover, backfill source identities from retained
+events or rebuild the replay range. Legacy closed rows carry no event ID
+for the new guard to match. A table with the reserved column outside the
+sorting key is refused. The migration preserves surviving history and
+does not recover versions already lost to the old key.
+
+The embedded MySQL and Kafka Connect paths retain their legacy layout.
+MySQL compressed transactions can reuse a binlog coordinate for multiple
+changes. Enabling the new key there requires a replay-stable discriminator
+across partial-transaction resume (01.08 §3.3).
 
 Golden DDL-path output (from
 `MySqlDDLParserListenerImplTest.testReplicationHistoryEnabledDDLTranslation()`;

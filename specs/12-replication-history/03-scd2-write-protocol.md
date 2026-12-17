@@ -35,12 +35,13 @@ of the new property, so the change can be audited.
 
 Notation: `k` = the source primary key (all its columns); `kb` / `ka` = the
 key of the before / after image of an UPDATE; `ts` = the event's `ts_sec`
-rendered as `DateTime` "without timezone adjustment" from the source
-timezone to the server timezone; `S` = the sentinel, epoch `4102444800` (`2100-01-01T00:00:00Z`; Spec 12.04 section 3.5)
-(12.02 §3.1); `V = historyVersion(record)` — the snowflake encoding of the event's **standard** version (§3.5, §3.5.1); `tz` = the resolved server timezone id. All FINAL reads below are
+as Unix seconds; `S` = the sentinel, epoch `4102444800` (`2100-01-01T00:00:00Z`; Spec 12.04 section 3.5)
+(12.02 §3.1); `V = historyVersion(record)` — the snowflake encoding of the event's **standard** version (§3.5, §3.5.1); `tz` = the resolved server timezone id. The open-row reads below are
 `SELECT ... FROM <table> FINAL WHERE <key predicate> AND `_valid_to` =
-toDateTime('S', 'tz') [AND `is_deleted` = 0]` — the **open-row predicate**;
-the `is_deleted` conjunct is present when the table has that column.
+toDateTime(S) [AND `is_deleted` = 0]` — the **open-row predicate**;
+Here `is_deleted` denotes the resolved delete marker, when present. The
+close SELECT also checks that the destination history key has no live row
+(`<missing close>`, §7.1).
 
 The protocol in one line: **every event emits rows carrying one version
 `V`; a change closes the visible open row at the key it replaces
@@ -78,12 +79,22 @@ Dispatch (`CDC_RECORD_STATE_BOTH`):
 
 ```
 INSERT INTO `t`(<all columns>)
-SELECT <close>   FROM `t` FINAL WHERE <kb> AND `_valid_to` = toDateTime('S','tz') AND `is_deleted` = 0  -- (1)
+SELECT <close>   FROM `t` FINAL WHERE <kb> AND `_valid_to` = toDateTime(S) AND `is_deleted` = 0 AND <missing close>  -- (1)
 UNION ALL
 SELECT <after>                                                                                            -- (2) no FROM: parameters
 [UNION ALL
-SELECT <marker>  FROM `t` FINAL WHERE <kb> AND `_valid_to` = toDateTime('S','tz') AND `is_deleted` = 0] -- (3) only when kb != ka
+SELECT <marker>  FROM `t` FINAL WHERE <kb> AND `_valid_to` = toDateTime(S) AND `is_deleted` = 0] -- (3) only when kb != ka
 ```
+
+For a table with a configured delete marker, `is_deleted` in the protocol
+denotes the marker resolved from the destination engine. Preserve any source
+column named `is_deleted` when the engine uses a different marker. Close,
+open, key-change, and bulk-close rows all use the same resolved marker.
+
+Decode PostgreSQL variable-scale numeric keys to their exact decimal values
+before matching either image. Compare decimal keys by value and render the
+close predicate with a string cast to the stored decimal type. Bind decimal
+parameters inside the after-image cast as strings to retain their precision.
 
 **Key unchanged (`kb = ka = k`) — two SELECTs:**
 
@@ -92,8 +103,9 @@ SELECT <marker>  FROM `t` FINAL WHERE <kb> AND `_valid_to` = toDateTime('S','tz'
 | (1) close | copied from the open row at `k` | copied | `ts` | `0` | `V` | copied |
 | (2) after | **bound parameters** from the after image | `ts` (bound) | `S` (bound) | `0` (literal) | `V` (literal) | `'U'` (literal) |
 
-Rows produced when the open row is visible: (1) the previous version, now
-closed at sorting key `(k, ts)`; (2) the new open version at `(k, S)`. The
+When the open row is visible and the close key is empty, the first SELECT
+closes the previous version at `(k, ts)`. The second writes the new open
+version at `(k, S)`. The
 after row supersedes the previous open row under `ReplacingMergeTree`
 because that row came from an **earlier event** and therefore carries a
 version `≤ V` (I2; on a tie `FINAL` keeps the later inserted row). The close
@@ -130,7 +142,9 @@ Formal: `Replication.History.keyChangeMarker`; properties
 `Replication.History.key_change_opens_new_key`.
 
 **Key predicate.** Every key column is used (`formatPrimaryKeyPredicate`,
-composite keys, 02.01 §3.5 a) in every table-reading SELECT. A record
+composite keys, 02.01 §3.5 a) in every table-reading SELECT. UPDATE and
+DELETE use the INSERT conversion for date and timestamp keys, including the
+replay check and old-key marker (02.01 §3.5 e, FM-02.01-4). A record
 without a primary key, or without any row image, is refused with
 `IllegalStateException` naming the topic (I9).
 
@@ -157,9 +171,9 @@ Dispatch (`CDC_RECORD_STATE_BEFORE` with `DELETE`):
 
 ```
 INSERT INTO `t`(<all columns>)
-SELECT <close>  FROM `t` FINAL WHERE <k> AND `_valid_to` = toDateTime('S','tz') AND `is_deleted` = 0   -- (1)
+SELECT <close>  FROM `t` FINAL WHERE <k> AND `_valid_to` = toDateTime(S) AND `is_deleted` = 0 AND <missing close>   -- (1)
 UNION ALL
-SELECT <marker> FROM `t` FINAL WHERE <k> AND `_valid_to` = toDateTime('S','tz') AND `is_deleted` = 0   -- (2)
+SELECT <marker> FROM `t` FINAL WHERE <k> AND `_valid_to` = toDateTime(S) AND `is_deleted` = 0   -- (2)
 ```
 
 | SELECT | data columns | `_valid_from` | `_valid_to` | `is_deleted` | `_version` | `_operation` |
@@ -183,16 +197,16 @@ properties `Replication.History.delete_hides_open_row`,
 In history mode the SCD2 table is **never truncated and never dropped**: a
 source `TRUNCATE TABLE` / `DROP TABLE` empties the current-state view while
 the closed versions survive, exactly as every other change. One
-column-agnostic statement (`QueryFormatter.getInsertQueryForBulkClose`)
-closes every open row and writes one marker per open row:
+statement (`QueryFormatter.getInsertQueryForBulkClose`) closes open rows
+whose destination close keys are empty and writes one marker per open row.
 
 ```
 INSERT INTO `db`.`t`
-SELECT * REPLACE (toDateTime('ts','tz') AS `_valid_to`, V AS `_version`)
-  FROM `db`.`t` FINAL WHERE `_valid_to` = toDateTime('S','tz') [AND `is_deleted` = 0]                                  -- (1)
+SELECT * REPLACE (toDateTime(ts) AS `_valid_to`, V AS `_version`)
+  FROM `db`.`t` FINAL WHERE `_valid_to` = toDateTime(S) [AND `is_deleted` = 0] AND <missing close>              -- (1)
 UNION ALL
-SELECT * REPLACE (toDateTime('ts','tz') AS `_valid_from`, [1 AS `is_deleted`,] 'T' AS `_operation`, V AS `_version`)
-  FROM `db`.`t` FINAL WHERE `_valid_to` = toDateTime('S','tz') [AND `is_deleted` = 0]                                  -- (2)
+SELECT * REPLACE (toDateTime(ts) AS `_valid_from`, [1 AS `is_deleted`,] 'T' AS `_operation`, V AS `_version`)
+  FROM `db`.`t` FINAL WHERE `_valid_to` = toDateTime(S) [AND `is_deleted` = 0]                                  -- (2)
 ```
 
 | SELECT | data columns | `_valid_from` | `_valid_to` | `is_deleted` | `_version` | `_operation` |
@@ -201,8 +215,11 @@ SELECT * REPLACE (toDateTime('ts','tz') AS `_valid_from`, [1 AS `is_deleted`,] '
 | (2) marker, per open row | copied | `ts` | `S` | `1` | `V` | `'T'` (TRUNCATE TABLE) / `'D'` (DROP TABLE) |
 
 `SELECT * REPLACE` keeps the table's column order, so the positional INSERT
-needs no column map; there is no primary-key predicate — every open row is
-closed; when the table has no `is_deleted` column the `1 AS is_deleted`
+needs no column map. The marker SELECT covers every open row. The close
+SELECT reads the sorting-key columns from the catalog for the destination-key
+check. Both open-row predicates qualify the columns with the source alias so
+ClickHouse reads the stored values before applying the `SELECT * REPLACE`
+projections. When the table has no `is_deleted` column the `1 AS is_deleted`
 replacement and the predicate conjunct are omitted. The statement only
 inserts: nothing is destroyed, and the statement binds no parameters.
 
@@ -352,10 +369,12 @@ Formal: `Replication.History.snowflake_encode_strict_mono`,
 `DateTime` is an unsigned 32-bit count) and embedded as `toDateTime(<epoch>)`
 with no time-zone text at all.
 
-**Which timestamp.** The epoch comes from
-`ClickHouseStruct.effectiveEventTimestampSeconds()`, one helper for every history
-statement and for the truncate bulk-close: the record's `tsSec` when it is
-positive; else `ts_ms / 1000`; else `debezium_ts_ms / 1000`; else 0. On the
+**Which timestamp.** For history statements and bulk closes, divide
+`ClickHouseStruct.getSourceTimestampMillis()` by 1000. Use the first positive
+time from `tsSec` (converted to milliseconds), `ts_ms`, `debezium_ts_ms` and
+the Connect record timestamp. Fail before writing if none exists. The
+upstream `effectiveEventTimestampSeconds()` API keeps its zero floor for
+records without a source or envelope time. On the
 Kafka Connect engine no value is assigned to `tsSec` (it keeps its `-1`
 sentinel; only the lightweight engine sets it), so reading `getTsSec()`
 directly wrote **epoch 0 — 1970-01-01** — into `_valid_from` and `_valid_to` of
@@ -407,7 +426,7 @@ streamed codes, not `'r'`.
 
 ### 3.8 What a reader must do
 - **Current state**: `SELECT ... FROM t FINAL WHERE _valid_to =
-  toDateTime('S') AND is_deleted = 0` — equals the source table (I3 on open
+  toDateTime(S) AND is_deleted = 0` — equals the source table (I3 on open
   rows, 12.02 §4); empty after a source truncate or drop.
 - **As-of `T`**: `WHERE _valid_from <= T AND T < _valid_to AND is_deleted = 0`
   (with `FINAL`) — every closed version is visible
@@ -427,14 +446,13 @@ streamed codes, not `'r'`.
    also exclude a same-second, same-version predecessor and lose its closed
    version, so the artifact is accepted (observed after a transient batch
    failure in the end-to-end history suite).
-1. **Second granularity of `_valid_to`.** `_valid_to` is a `DateTime`
-   (seconds). Two versions of one key closed **within the same second**
-   share the sorting key `(k, ts)`; under `ReplacingMergeTree` the later
-   one (higher or equal version, later inserted) wins and the earlier closed
-   version is not visible under `FINAL`. The **current-state view is
-   unaffected** — only the as-of history inside that second is coarsened.
-   The theorem `closed_row_visible_at_close_key` states its hypothesis
-   accordingly (`hfresh`: no earlier row of the key was closed at `ts`).
+1. **Second granularity of `_valid_to`.** The DateTime validity columns
+   still measure seconds. On a close-event table, two closes at the same
+   time have distinct keys and both survive. An intermediate state between
+   equal bounds has an empty half-open interval. As-of reads at that
+   second return the final state of the captured changes at that boundary.
+   On the legacy layout only the first retained close of a key at a given
+   second is kept.
 2. **GTID version tie within one millisecond.** On the GTID version path of
    02.01 §3.1 all rows of one transaction inside one millisecond carry **one
    version**. `FINAL` resolves such ties to the later inserted row, so the
@@ -487,6 +505,11 @@ streamed codes, not `'r'`.
 - `QueryFormatterTest.allRowsOfOneEventShareOneVersion()` — §3.5: every `_version` literal in the UPDATE, key-change and DELETE statements equals the event version; no `V+1`.
 - `QueryFormatterTest.truncateClosesEveryOpenRowAndMarksIt()` — §3.4: the bulk-close statement (`SELECT * REPLACE`, no key predicate, close at `ts`, marker `'T'` at the sentinel, `is_deleted` handling).
 - `QueryFormatterTest.testGetInsertQueryForDelete()` — §3.3: one `UNION ALL`, `'D'`, empty parameter map, both rows at `V`.
+- `ReplicationHistoryIT.updateAndDeleteLeaveSiblingAccountUntouched()` and
+  `ReplicationHistoryIT.uuidAndDecimalKeysKeepExactValuesInPredicatesAndAfterImages()`
+  compare the changed and adjacent keys in separate tables with background
+  merges enabled. Check the original sibling payload, version and interval.
+- `ReplicationHistoryIT.dateAndTimestampKeysCloseOnlyTheMatchingVersion()` — insert through the JDBC writer with a composite Date32 and DateTime64 key. Check closed and current values after UPDATE and DELETE, including neighbors one day and one microsecond away, under `FINAL`.
 - `QueryFormatterTest.updateAndDeleteQueriesUseEveryPrimaryKeyColumn()`, `ReplicationHistoryHandlerTest.compositePrimaryKeyClosesOnlyTheMatchingRow()` — composite-key predicate in every table-reading SELECT.
 - `ReplicationHistoryHandlerTest.closePredicateUsesBeforeImageKey()` — §3.2: the key values come from the before image.
 - `ReplicationHistoryHandlerTest.keyChangingUpdateClosesAndRetiresTheOldKey()` — §3.2: `keyChanged` is set when a key column differs and the generated statement carries the marker.
@@ -533,7 +556,48 @@ streamed codes, not `'r'`.
 ---
 
 ## 7. Failure Modes & Recovery
-The standard protocol recovers by replay: at-least-once delivery plus `ReplacingMergeTree` versions converge the replica. The SCD2 protocol **does not**. Each UPDATE, DELETE and bulk close reads the current open row back out of the target and derives its rows from it, so replaying an event against a later state writes different rows than the first delivery did. The current-state view (open rows) still converges after a replay. The closed versions do not: a replay can overwrite them, and **MySQL holds no history, so they cannot be re-synchronised from the source**. The only other record of past versions is the audit table of 12.04, which keeps `replication.history.ttl` days. Every failure that ends in a replay therefore has a permanent history cost, and the repair is the bounded, key-scoped procedure of FM-12.03-8. Throughput is the second weak point: one round trip per UPDATE or DELETE.
+
+### 7.1 Preserve retained close rows during replay
+
+An UPDATE, DELETE, or bulk close may append a close row only if the statement
+sees no live closed row at its destination sorting key `(source key, event time)`.
+The close SELECT performs this check against the same target and snapshot as
+its open-row read. For UPDATE and DELETE the lookup uses the complete typed
+before key and the exact close timestamp. For a bulk close it matches the
+table's sorting-key columns other than `_valid_to` against the closed
+partition at the exact event time. The after-image and marker SELECTs retain
+their existing ordering and predicates, so complete replay still converges
+the open rows to the source. No version-floor or offset acknowledgement
+rule changes.
+
+Formal: `Replication.History.retained_close_survives_replay` and
+`Replication.History.close_guard_retains_open_rows`.
+
+This protects existing closed rows even when they were written by an earlier
+release, have merged, or were recorded by the same event before a retry.
+
+On a close-event table (12.02 §3.4.1) the destination is
+`(source key, event time, _close_id)`. For embedded PostgreSQL `pgoutput`
+the ID consists of the stable source name and the WAL LSN. UPDATE and
+DELETE of a heap tuple each have their own WAL record. A TRUNCATE uses
+its event coordinates once per affected key. Multi-inserts can share an
+LSN and only write the open key. A transaction ordinal can restart after
+a partial-transaction checkpoint, so only the WAL position is used.
+The same source stream must be used across rewind, regardless of slot name.
+Missing required source coordinates fail the write. Open rows and markers
+use the empty string, so the after image and marker retain their original
+version-ordering behavior. All replay checks use the full close key.
+The legacy guard uses only the source key and event time.
+
+Formal: `Replication.History.postgres_distinct_closes_survive_timestamp_ties`
+and `Replication.History.postgres_open_key_ignores_event_id`.
+
+Verify same-transaction PostgreSQL updates of one key under `FINAL` and
+after physical merge, then restore the earlier checkpoint onto a slot
+retaining the WAL. Compare raw closed rows and their versions before and
+after replay, and query the half-open intervals on either side of the
+commit boundary. Repeat with a drained table migrated from the legacy key
+and with a checkpoint captured after the first write of the transaction.
 
 - **FM-12.03-1 A later statement in the batch fails after an UPDATE or DELETE history statement already ran**
   - **Trigger**: a batch fails after some of its SCD2 statements have run. A later statement hits a retriable ClickHouse error (`TOO_MANY_PARTS` 252, `MEMORY_LIMIT_EXCEEDED` 241, a timeout or reset), a `StaleSchemaCacheException`, or `processRecordsByTopic` returns false. `ClickHouseBatchRunnable` keeps `currentBatch` and re-runs `processBatch` on the same `ClickHouseStruct` objects.
@@ -547,13 +611,12 @@ The standard protocol recovers by replay: at-least-once delivery plus `Replacing
 
 - **FM-12.03-2 Restart redelivery re-applies the unacknowledged window against a later state**
   - **Trigger**: `kill -9`, OOM, a host crash, or an engine recreation while written batches are not yet acknowledged. Debezium re-publishes them from the last committed offset.
-  - **Behaviour**: redelivered events are versioned above everything the previous run wrote (spec 02.04 §3.2). A redelivered UPDATE of key `k` closes the key's current open row, which is possibly the after image of a later event of the same window that is already applied. It closes it at `(k, ts_event)` with the higher version, which supersedes the original close row at that sorting key. The result is a closed row whose `_valid_from` is later than its `_valid_to`, and the original closed version is gone. The redelivered after row then makes the older image current again until the later events of the window are replayed. Redelivered INSERTs likewise re-open a key until its later DELETE is replayed. Bulk closes re-close rows opened after them.
-  - **Detection**: none. Damage query: `SELECT count() FROM <history db>.<t> WHERE _valid_from > _valid_to`. The redelivered coordinates also appear twice in the audit table (12.04 §7 FM-12.04-2).
-  - **Blast radius**: the current state regresses transiently during the replay and converges when it ends. For every key updated in the window, the version before its first redelivered event is lost and inverted rows are left behind.
-  - **Recovery**: the current state heals by the replay. History: FM-12.03-8, scoped to the window between the last committed offset (`show_replica_status`) and the crash.
-  - **RTO**: current state, a restart (about 20 s) plus the replay of the unacknowledged batches. History, manual and unmeasured.
-  - **Test**: GAP: a crash-restart integration test asserting that no closed version is lost and no `_valid_from > _valid_to` row appears (spec 02.04 §5 notes that no crash-restart test exists).
-  - **DEFECT**: history mode is not idempotent under the at-least-once delivery the connector provides.
+  - **Behaviour**: a restart still assigns versions above the previous run (spec 02.04 §3.2). The close guard preserves each existing live closed row. Previously, a replay could close a later open row at the earlier event's time, supersede the original closed row and leave an inverted interval.
+  - **Detection**: for previously damaged data, query `_valid_from > _valid_to`. The redelivered coordinates can still appear twice in the audit table (12.04 §7 FM-12.04-2).
+  - **Blast radius**: the open view may regress during replay and converges when it ends. Retained live closed rows stay unchanged.
+  - **Recovery**: complete replay for the open view. For damage predating the guard, use FM-12.03-8.
+  - **RTO**: process restart plus the duration of the replay.
+  - **Test**: rewind a durable checkpoint on a retained WAL slot and re-apply separated UPDATEs. Compare closed payloads, intervals, and versions before replay, under `FINAL` afterward, and after a physical merge.
 
 - **FM-12.03-3 One round trip and new parts per UPDATE or DELETE: huge transactions do not drain**
   - **Trigger**: a bulk `UPDATE` or `DELETE` of millions of rows (a multi-GB transaction), or a sustained high update rate.

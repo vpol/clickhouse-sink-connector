@@ -20,7 +20,7 @@ For a given table $T$ and record schema $S$:
 1. Identifies the intersection of ClickHouse physical columns (`columnNameToDataTypeMap`, spec 08.01) and CDC record fields, honouring the field-membership rules of spec 04.03.
 2. Appends the engine columns present in the ClickHouse table:
    - the version column: the name **resolved from the engine clause** (`ReplacingMergeTree(ver)` → `ver`, spec 08.01 §3.1) as well as the default `_version`,
-   - the delete column: the resolved one for the new-style engine (`ReplacingMergeTree(ver, removed)` → `removed`), else the configured `replacingmergetree.delete.column`, as well as the default `is_deleted`,
+   - the delete column: the resolved one for the new-style engine (`ReplacingMergeTree(ver, removed)` → `removed`), with the bare-engine rules of 08.06. Only the legacy unresolved path may guess `is_deleted`. A separate source field of that name follows ordinary schema membership when a different marker is resolved,
    - the sign column: the name resolved from `CollapsingMergeTree(sgn)` as well as the default `_sign`,
    - Kafka metadata columns when `includeKafkaMetaData`, and the raw-data column when `includeRawData`.
 

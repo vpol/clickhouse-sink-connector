@@ -47,10 +47,19 @@ takes no configuration input.
 - The refusal is not an exemption from the rest of the write path. A bare table with no
   DELETE records and no key-moving UPDATE writes exactly as before.
 
+3.2.1 Fork compatibility for generated metadata (08.01 §3.2.1).
+On a one-argument engine with generated version and generated UInt8 marker,
+legacy readers use the marker after FINAL. Keep their 0/1 protocol and
+preserve generated expressions when enforcing writability, including after
+restart. An ordinary column or a source-owned flag must never be treated
+as this metadata. Require the legacy zero expression and, on reloading
+a DEFAULT pair, the original generated version expression. Refuse a source
+collision before binding. Test the generated layout alongside bare-engine refusals.
+
 3.3 Two-argument engine (`ReplacingMergeTree(<version>, <delete column>)`).
 - The delete column is the named argument. A DELETE binds 1 into it, and a live row binds 0.
-- The name guards for `is_deleted` and `_sign` remain in force, as before, because the engine
-  names the flags it manages.
+- When the engine names another marker, `is_deleted` belongs to the source.
+  Omit it for an older schema without that field and preserve any supplied value.
 
 3.4 Configured default. `replacingmergetree.delete.column` is not consulted when the engine
 clause of a table with a version column is known. A grouper that is built without a version
@@ -59,8 +68,8 @@ version column (`ClickHouseBatchRunnable` and `ClickHouseBatchWriter`), so that 
 reached for a live ReplacingMergeTree table.
 
 3.5 Replication history. The replication-history mode (`replication.history.enable=true`)
-keeps the historical behaviour for its own tables, which are created as
-`ReplacingMergeTree(_version, is_deleted)`. The refusal in 3.2 is exempt there, as it is for
+keeps the historical behaviour for its own tables, which use the resolved marker,
+including `ReplacingMergeTree(_version, _is_deleted)`. The refusal in 3.2 is exempt there, as it is for
 `ignore_delete=true`.
 
 3.6 No contradicting value. A flag column is bound a value only when the resolved delete column
